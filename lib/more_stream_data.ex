@@ -1,6 +1,27 @@
 defmodule MoreStreamData do
   @moduledoc """
-  Additional generators based on `StreamData`
+  Additional generators for `StreamData`.
+
+  `MoreStreamData` extends Elixir property-based tests with generators for
+  common application data: IP addresses, domains, URLs, email addresses,
+  decimals, durations, datetimes, bounded integers and floats, sampled lists,
+  and strings generated from regular expressions.
+
+  All functions return `StreamData.t()` values, so they can be used directly in
+  `ExUnitProperties.check all/2` and composed with regular `StreamData`
+  combinators.
+
+  ## Examples
+
+      check all email <- MoreStreamData.email() do
+        assert String.contains?(email, "@")
+      end
+
+      regex = ~r/^[A-Z]{3}-\\d{4}$/
+
+      check all code <- MoreStreamData.from_regex(regex) do
+        assert Regex.match?(regex, code)
+      end
   """
 
   import Bitwise
