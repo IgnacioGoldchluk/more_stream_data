@@ -461,6 +461,76 @@ defmodule MoreStreamData.RegexGen.TokenizerTest do
                 [{:meta_sequence, :space}, {:literal, ?.}, {:literal, ?-}]}
              ])
     end
+
+    test "']' at the start of positive and negative character classes is parsed as literal" do
+      assert matches_tokens(~r/[]a]/, [
+               {:character_class, :positive, [{:literal, ?]}, {:literal, ?a}]}
+             ])
+
+      assert matches_tokens(~r/[^]a]/, [
+               {:character_class, :negative, [{:literal, ?]}, {:literal, ?a}]}
+             ])
+    end
+
+    test "hex escapes and escaped range endpoints work inside character classes" do
+      assert matches_tokens(~r/[\x20\x{41}]/, [
+               {:character_class, :positive, [{:literal, 0x20}, {:literal, 0x41}]}
+             ])
+
+      assert matches_tokens(~r/[\x20-\x22]/, [
+               {:character_class, :positive, [{:range, {0x20, 0x22}}]}
+             ])
+
+      assert matches_tokens(~r/[A-\]]/, [
+               {:character_class, :positive, [{:range, {?A, ?]}}]}
+             ])
+
+      assert matches_tokens(~r/[\t-z]/, [
+               {:character_class, :positive, [{:range, {?\t, ?z}}]}
+             ])
+
+      assert matches_tokens(~r/[\--a]/, [
+               {:character_class, :positive, [{:range, {?-, ?a}}]}
+             ])
+    end
+
+    test "POSIX character classes are parsed inside character classes" do
+      assert matches_tokens(~r/[[:digit:]_]/, [
+               {:character_class, :positive, [{:range, {?0, ?9}}, {:literal, ?_}]}
+             ])
+
+      assert matches_tokens(~r/[[:alpha:]]/, [
+               {:character_class, :positive, [{:range, {?A, ?Z}}, {:range, {?a, ?z}}]}
+             ])
+    end
+
+    test "octal escapes and \\Q...\\E literal quoting are tokenized accurately" do
+      assert matches_tokens(~r/\012\o{101}/, [
+               {:literal, 0o12},
+               :concat,
+               {:literal, 0o101}
+             ])
+
+      assert matches_tokens(~r/[\012\o{101}]/, [
+               {:character_class, :positive, [{:literal, 0o12}, {:literal, 0o101}]}
+             ])
+
+      assert matches_tokens(~r/\Qa.b[1]+\E/, [
+               {:literal, ?a},
+               :concat,
+               {:literal, ?.},
+               :concat,
+               {:literal, ?b},
+               :concat,
+               {:literal, ?[},
+               :concat,
+               {:literal, ?1},
+               :concat,
+               {:literal, ?]},
+               :concat,
+               {:literal, ?+}
+             ])
+    end
   end
 
   describe "character ranges" do
@@ -543,6 +613,8 @@ defmodule MoreStreamData.RegexGen.TokenizerTest do
       ]
 
       assert matches_tokens(pattern, expected)
+
+      assert matches_tokens(~r/a(?# comment \)b/, [{:literal, ?a}, :concat, {:literal, ?b}])
     end
 
     test "discard non-capturing and named group information" do

@@ -17,8 +17,30 @@ defmodule MoreStreamData.RegexGen.Strategy do
   @extended_ascii Enum.to_list(0..255)
   @extended_ascii_printable Enum.filter(@extended_ascii, &String.printable?(<<&1>>))
 
+  @digits Enum.to_list(?0..?9)
   @blanks [?\s, ?\t]
   @whitespace ~c"\r\n\t\v\f\s"
+  @verticals [?\n, ?\v, ?\r, ?\f]
+  @newlines [?\n, ?\r]
+
+  @non_digit_all @extended_ascii -- @digits
+  @non_digit_printable @extended_ascii_printable -- @digits
+  @non_space_all @extended_ascii -- @whitespace
+  @non_space_printable @extended_ascii_printable -- @whitespace
+  @non_blank_all @extended_ascii -- @blanks
+  @non_blank_printable @extended_ascii_printable -- @blanks
+  @non_vertical_all @extended_ascii -- @verticals
+  @non_vertical_printable @extended_ascii_printable -- @verticals
+  @non_newline_all @extended_ascii -- @newlines
+  @non_newline_printable @extended_ascii_printable -- @newlines
+
+  @digit_set MapSet.new(@digits)
+  @space_set MapSet.new(@whitespace)
+  @vertical_set MapSet.new(@verticals)
+  @word_set MapSet.new(@word)
+  @blank_set MapSet.new(@blanks)
+  @all_ascii_set MapSet.new(0..127)
+  @printable_ascii_set MapSet.new(@extended_ascii_printable)
 
   @doc """
   Generates values for the given regex
@@ -29,6 +51,13 @@ defmodule MoreStreamData.RegexGen.Strategy do
       nil -> :ok
       n when is_integer(n) and n > 0 -> :ok
       invalid -> raise ArgumentError, "max_length must be a positive integer, got: #{invalid}"
+    end
+
+    character_set = Keyword.get(opts, :character_set, :all)
+
+    unless character_set in [:all, :printable] do
+      raise ArgumentError,
+            "character_set must be :all or :printable, got: #{inspect(character_set)}"
     end
 
     options = parse_opts(regex, opts)
@@ -113,34 +142,31 @@ defmodule MoreStreamData.RegexGen.Strategy do
   defp from_ast({:meta_sequence, :word}, _, _), do: StreamData.member_of(@word)
   defp from_ast({:meta_sequence, :digit}, _, _), do: StreamData.integer(?0..?9)
   defp from_ast({:meta_sequence, :blank}, _, _), do: StreamData.member_of(@blanks)
-  defp from_ast({:meta_sequence, :space}, _, _), do: StreamData.member_of(spaces())
+  defp from_ast({:meta_sequence, :space}, _, _), do: StreamData.member_of(@whitespace)
   defp from_ast({:meta_sequence, :non_word}, _, _), do: StreamData.member_of(@non_word)
-  defp from_ast({:meta_sequence, :vertical_space}, _, _), do: StreamData.member_of(verticals())
+  defp from_ast({:meta_sequence, :vertical_space}, _, _), do: StreamData.member_of(@verticals)
 
   defp from_ast({:meta_sequence, :non_vertical_space}, opts, _) do
-    ascii_codepoint(opts[:character_set])
-    |> StreamData.filter(&(&1 not in verticals()))
+    StreamData.member_of(non_vertical_chars(opts[:character_set]))
   end
 
   defp from_ast({:meta_sequence, :non_digit}, opts, _) do
-    ascii_codepoint(opts[:character_set])
-    |> StreamData.filter(&(&1 not in digit()))
+    StreamData.member_of(non_digit_chars(opts[:character_set]))
   end
 
   defp from_ast({:meta_sequence, :non_blank}, opts, _) do
-    ascii_codepoint(opts[:character_set]) |> StreamData.filter(&(&1 not in @blanks))
+    StreamData.member_of(non_blank_chars(opts[:character_set]))
   end
 
   defp from_ast({:meta_sequence, :non_space}, opts, _) do
-    ascii_codepoint(opts[:character_set]) |> StreamData.filter(&(&1 not in spaces()))
+    StreamData.member_of(non_space_chars(opts[:character_set]))
   end
 
   defp from_ast(:any_character, opts, _) do
     if :dotall in opts[:regex_opts] do
       ascii_codepoint(opts[:character_set])
     else
-      ascii_codepoint(opts[:character_set])
-      |> StreamData.filter(&(&1 not in newlines()))
+      StreamData.member_of(non_newline_chars(opts[:character_set]))
     end
   end
 
@@ -173,7 +199,7 @@ defmodule MoreStreamData.RegexGen.Strategy do
   defp from_ast({:quantifier, quantifier, _greedy_lazy, expression}, opts, budget) do
     {q_min, q_max} = quantifier_bounds(quantifier)
     expr_min = min_length(expression)
-    max_by_budget = if(expr_min > 0, do: div(budget, expr_min), else: budget)
+    max_by_budget = if(expr_min > 0, do: div(budget, expr_min), else: max(q_min, budget))
     effective_max = if(is_nil(q_max), do: max_by_budget, else: min(q_max, max_by_budget))
 
     case fixed_length(expression) do
@@ -300,33 +326,46 @@ defmodule MoreStreamData.RegexGen.Strategy do
   defp generated_length(list) when is_list(list),
     do: Enum.reduce(list, 0, &(generated_length(&1) + &2))
 
-  defp newlines, do: MapSet.new([?\n, ?\r])
-  defp spaces, do: MapSet.new(@whitespace)
-  defp verticals, do: MapSet.new([?\n, ?\v, ?\r, ?\f])
-  defp digit, do: MapSet.new(?0..?9)
+  defp non_digit_chars(:all), do: @non_digit_all
+  defp non_digit_chars(:printable), do: @non_digit_printable
+
+  defp non_space_chars(:all), do: @non_space_all
+  defp non_space_chars(:printable), do: @non_space_printable
+
+  defp non_blank_chars(:all), do: @non_blank_all
+  defp non_blank_chars(:printable), do: @non_blank_printable
+
+  defp non_vertical_chars(:all), do: @non_vertical_all
+  defp non_vertical_chars(:printable), do: @non_vertical_printable
+
+  defp non_newline_chars(:all), do: @non_newline_all
+  defp non_newline_chars(:printable), do: @non_newline_printable
 
   defp all_values(classes, base) when is_list(classes) do
     classes |> Enum.map(&all_values(&1, base)) |> Enum.reduce(&MapSet.union/2)
   end
 
-  defp all_values({:meta_sequence, :digit}, _base), do: digit()
-  defp all_values({:meta_sequence, :non_digit}, base), do: not_values(digit(), base)
-  defp all_values({:meta_sequence, :space}, _base), do: spaces()
-  defp all_values({:meta_sequence, :non_space}, base), do: not_values(spaces(), base)
-  defp all_values({:meta_sequence, :word}, _base), do: MapSet.new(@word)
-  defp all_values({:meta_sequence, :non_word}, base), do: not_values(MapSet.new(@word), base)
-  defp all_values({:meta_sequence, :blank}, _base), do: MapSet.new(@blanks)
-  defp all_values({:meta_sequence, :non_blank}, base), do: not_values(MapSet.new(@blanks), base)
-  defp all_values({:meta_sequence, :vertical_space}, _base), do: verticals()
+  defp all_values({:meta_sequence, :digit}, _base), do: @digit_set
+  defp all_values({:meta_sequence, :non_digit}, base), do: not_values(@digit_set, base)
+  defp all_values({:meta_sequence, :space}, _base), do: @space_set
+  defp all_values({:meta_sequence, :non_space}, base), do: not_values(@space_set, base)
+  defp all_values({:meta_sequence, :word}, _base), do: @word_set
+  defp all_values({:meta_sequence, :non_word}, base), do: not_values(@word_set, base)
+  defp all_values({:meta_sequence, :blank}, _base), do: @blank_set
+  defp all_values({:meta_sequence, :non_blank}, base), do: not_values(@blank_set, base)
+  defp all_values({:meta_sequence, :vertical_space}, _base), do: @vertical_set
 
   defp all_values({:meta_sequence, :non_vertical_space}, base),
-    do: not_values(verticals(), base)
+    do: not_values(@vertical_set, base)
+
+  defp all_values({:character_class, :negative, set}, base),
+    do: not_values(all_values(set, base), base)
 
   defp all_values({:range, {low, high}}, _base), do: MapSet.new(low..high)
   defp all_values({:literal, val}, _base), do: MapSet.new([val])
 
-  defp all_values(:printable), do: MapSet.new(@extended_ascii_printable)
-  defp all_values(:all), do: MapSet.new(0..127)
+  defp all_values(:printable), do: @printable_ascii_set
+  defp all_values(:all), do: @all_ascii_set
 
   @spec not_values(MapSet.t(), MapSet.t()) :: MapSet.t()
   defp not_values(other, base), do: MapSet.difference(base, other)

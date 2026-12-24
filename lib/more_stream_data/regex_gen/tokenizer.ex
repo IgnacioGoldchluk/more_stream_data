@@ -14,13 +14,34 @@ defmodule MoreStreamData.RegexGen.Tokenizer do
   # Symbols that have a different value when preceded by "\"
   @escaped_symbols %{
     ?a => ?\a,
-    ?0 => ?\0,
     ?t => ?\t,
     ?v => ?\v,
     ?r => ?\r,
     ?n => ?\n,
     ?f => ?\f,
     ?e => ?\e
+  }
+
+  @posix_classes %{
+    "alnum" => [{:range, {?0, ?9}}, {:range, {?A, ?Z}}, {:range, {?a, ?z}}],
+    "alpha" => [{:range, {?A, ?Z}}, {:range, {?a, ?z}}],
+    "ascii" => [{:range, {0, 127}}],
+    "blank" => [{:meta_sequence, :blank}],
+    "cntrl" => [{:range, {0, 31}}, {:literal, 127}],
+    "digit" => [{:range, {?0, ?9}}],
+    "graph" => [{:range, {33, 126}}],
+    "lower" => [{:range, {?a, ?z}}],
+    "print" => [{:range, {32, 126}}],
+    "punct" => [
+      {:range, {33, 47}},
+      {:range, {58, 64}},
+      {:range, {91, 96}},
+      {:range, {123, 126}}
+    ],
+    "space" => [{:meta_sequence, :space}],
+    "upper" => [{:range, {?A, ?Z}}],
+    "word" => [{:meta_sequence, :word}],
+    "xdigit" => [{:range, {?0, ?9}}, {:range, {?A, ?F}}, {:range, {?a, ?f}}]
   }
 
   @type range :: {:range, {char(), char()}}
@@ -44,7 +65,8 @@ defmodule MoreStreamData.RegexGen.Tokenizer do
           {:quantifier, special_quantifier() | range_quantifier(), :greedy | :lazy | :possessive}
 
   @type character_class ::
-          {:character_class, :negative | :positive, [range() | literal() | meta_sequence()]}
+          {:character_class, :negative | :positive,
+           [range() | literal() | meta_sequence() | character_class()]}
 
   @type token ::
           :lparen
@@ -180,19 +202,35 @@ defmodule MoreStreamData.RegexGen.Tokenizer do
     tokenize(rest, [to_meta_sequence(seq) | acc])
   end
 
+  defp tokenize([?\\, ?Q | rest], acc) do
+    {quoted_tokens, remaining} = consume_quoted_literals(rest, [])
+    tokenize(remaining, quoted_tokens ++ acc)
+  end
+
   defp tokenize([?\\, ?c, char | rest], acc) when char in 0x20..0x7E do
     tokenize(rest, [{:literal, control_char(char)} | acc])
   end
 
   defp tokenize([?\\, ?x, ?{ | rest], acc) do
     # Consume until we hit a `}` and convert to integer
-    {hex_digits, rest} = consume_hex([], rest)
+    {hex_digits, rest} = consume_until_brace([], rest)
     value = if(hex_digits == "", do: 0, else: String.to_integer(hex_digits, 16))
     tokenize(rest, [{:literal, value} | acc])
   end
 
   defp tokenize([?\\, ?x | rest], acc) do
     {value, remaining} = consume_hex_up_to_two(rest)
+    tokenize(remaining, [{:literal, value} | acc])
+  end
+
+  defp tokenize([?\\, ?o, ?{ | rest], acc) do
+    {oct_digits, rest} = consume_until_brace([], rest)
+    value = if(oct_digits == "", do: 0, else: String.to_integer(oct_digits, 8))
+    tokenize(rest, [{:literal, value} | acc])
+  end
+
+  defp tokenize([?\\, ?0 | rest], acc) do
+    {value, remaining} = consume_octal_up_to_two(rest)
     tokenize(remaining, [{:literal, value} | acc])
   end
 
@@ -266,7 +304,6 @@ defmodule MoreStreamData.RegexGen.Tokenizer do
   defp discard_named_group([?> | rest]), do: rest
   defp discard_named_group([_ | rest]), do: discard_named_group(rest)
 
-  defp discard_comment([?\\, ?) | rest]), do: discard_comment(rest)
   defp discard_comment([?) | rest]), do: rest
   defp discard_comment([_ | rest]), do: discard_comment(rest)
 
@@ -340,46 +377,135 @@ defmodule MoreStreamData.RegexGen.Tokenizer do
   end
 
   # When inside character class "[]" everything is considered as literal except
-  # for ranges like [a-z] and character classes like \w
+  # for ranges like [a-z], POSIX classes like [:alpha:], and meta sequences like \w
   @spec character_class(charlist()) :: {[token()], charlist()}
-  defp character_class(pattern), do: character_class(pattern, [])
-  defp character_class([?] | rest], items), do: {Enum.reverse(items), rest}
+  defp character_class(pattern), do: character_class(pattern, [], true)
 
-  defp character_class([?\\, ?- | rest], items) do
-    character_class(rest, [{:literal, ?-} | items])
+  defp character_class([?] | rest], items, false), do: {Enum.reverse(items), rest}
+
+  defp character_class([?\\, ?Q | rest], items, _first?) do
+    {quoted, remaining} = consume_quoted_literals(rest, [])
+    character_class(remaining, quoted ++ items, false)
   end
 
-  defp character_class([?\\, ?c, char | rest], items) when char in 0x20..0x7E do
-    character_class(rest, [{:literal, control_char(char)} | items])
+  defp character_class([?[, ?: | rest] = pattern, items, first?) do
+    case parse_posix_class(rest) do
+      {:ok, posix_tokens, remaining} ->
+        character_class(remaining, Enum.reverse(posix_tokens) ++ items, false)
+
+      :not_posix ->
+        parse_class_item(pattern, items, first?)
+    end
   end
 
-  defp character_class([char1, ?-, ?] | rest], items) do
-    {Enum.reverse([{:literal, ?-}, {:literal, char1} | items]), rest}
+  defp character_class(pattern, items, first?), do: parse_class_item(pattern, items, first?)
+
+  defp parse_class_item(pattern, items, _first?) do
+    case parse_class_atom(pattern) do
+      {:token, token, rest} ->
+        character_class(rest, [token | items], false)
+
+      {:literal, low, [?-, ?] | rest]} ->
+        {Enum.reverse([literal(?-), literal(low) | items]), rest}
+
+      {:literal, low, [?- | after_dash]} ->
+        parse_class_range(low, after_dash, items)
+
+      {:literal, char, rest} ->
+        character_class(rest, [literal(char) | items], false)
+    end
   end
 
-  defp character_class([low, ?-, high | rest], items) when low <= high do
-    character_class(rest, [{:range, {low, high}} | items])
+  defp parse_class_range(low, after_dash, items) do
+    case parse_class_atom(after_dash) do
+      {:literal, high, rest} when low <= high ->
+        character_class(rest, [{:range, {low, high}} | items], false)
+
+      {:literal, high, _rest} ->
+        raise UnsupportedToken, token: <<low::utf8, ?-, high::utf8>>
+
+      {:token, token, rest} ->
+        character_class(rest, [token, literal(?-), literal(low) | items], false)
+    end
   end
 
-  defp character_class([low, ?-, high | _] = _pattern, _items) when low > high do
-    raise UnsupportedToken, token: <<low::utf8, ?-, high::utf8>>
+  defp parse_class_atom([?\\, s | rest]) when s in @meta_sequences do
+    {:token, to_meta_sequence(s), rest}
   end
 
-  defp character_class([?\\, s | rest], items) when s in @meta_sequences do
-    character_class(rest, [to_meta_sequence(s) | items])
+  defp parse_class_atom([?\\, ?c, char | rest]) when char in 0x20..0x7E do
+    {:literal, control_char(char), rest}
   end
 
-  defp character_class([?\\, s | rest], items) when s in @special_symbols do
-    character_class(rest, [literal(s) | items])
+  defp parse_class_atom([?\\, ?x, ?{ | rest]) do
+    {hex_digits, remaining} = consume_until_brace([], rest)
+    value = if(hex_digits == "", do: 0, else: String.to_integer(hex_digits, 16))
+    {:literal, value, remaining}
   end
 
-  defp character_class([?\\, s | rest], items) do
-    character_class(rest, [literal(Map.get(@escaped_symbols, s, s)) | items])
+  defp parse_class_atom([?\\, ?x | rest]) do
+    {value, remaining} = consume_hex_up_to_two(rest)
+    {:literal, value, remaining}
   end
 
-  defp character_class([char | rest], items) do
-    character_class(rest, [literal(char) | items])
+  defp parse_class_atom([?\\, ?o, ?{ | rest]) do
+    {oct_digits, remaining} = consume_until_brace([], rest)
+    value = if(oct_digits == "", do: 0, else: String.to_integer(oct_digits, 8))
+    {:literal, value, remaining}
   end
+
+  defp parse_class_atom([?\\, ?0 | rest]) do
+    {value, remaining} = consume_octal_up_to_two(rest)
+    {:literal, value, remaining}
+  end
+
+  defp parse_class_atom([?\\, s | rest]) when s in @special_symbols do
+    {:literal, s, rest}
+  end
+
+  defp parse_class_atom([?\\, s | rest]) do
+    {:literal, Map.get(@escaped_symbols, s, s), rest}
+  end
+
+  defp parse_class_atom([char | rest]) do
+    {:literal, char, rest}
+  end
+
+  defp parse_posix_class([?^ | rest]) do
+    case consume_posix_name(rest, []) do
+      {:ok, name, remaining} ->
+        case Map.fetch(@posix_classes, name) do
+          {:ok, tokens} -> {:ok, [{:character_class, :negative, tokens}], remaining}
+          :error -> raise UnsupportedToken, token: "[:^#{name}:]"
+        end
+
+      :error ->
+        :not_posix
+    end
+  end
+
+  defp parse_posix_class(rest) do
+    case consume_posix_name(rest, []) do
+      {:ok, name, remaining} ->
+        case Map.fetch(@posix_classes, name) do
+          {:ok, tokens} -> {:ok, tokens, remaining}
+          :error -> raise UnsupportedToken, token: "[:#{name}:]"
+        end
+
+      :error ->
+        :not_posix
+    end
+  end
+
+  defp consume_posix_name([?:, ?] | rest], acc) when acc != [] do
+    {:ok, acc |> Enum.reverse() |> List.to_string(), rest}
+  end
+
+  defp consume_posix_name([c | rest], acc) when c in ?a..?z do
+    consume_posix_name(rest, [c | acc])
+  end
+
+  defp consume_posix_name(_, _), do: :error
 
   @spec to_quantifier(char(), :greedy | :lazy | :possessive) :: quantifier()
   defp to_quantifier(char, mode \\ :greedy)
@@ -452,29 +578,31 @@ defmodule MoreStreamData.RegexGen.Tokenizer do
   defp parse_quantifier_mode([?+ | rest]), do: {quantifier_mode_possessive(), rest}
   defp parse_quantifier_mode(rest), do: {quantifier_mode_greedy(), rest}
 
-  defp add_empty([:union | _] = tokens), do: add_empty(tokens, [:empty])
-  defp add_empty(tokens), do: add_empty(tokens, [])
+  defp add_empty(tokens), do: add_empty(tokens, nil, [])
 
-  defp add_empty([], acc), do: Enum.reverse(acc)
+  defp add_empty([], :union, acc), do: Enum.reverse([:empty | acc])
+  defp add_empty([], _prev_real, acc), do: Enum.reverse(acc)
 
-  defp add_empty([:lparen, :rparen | rest], acc) do
-    add_empty(rest, [:rparen, :empty, :lparen | acc])
+  defp add_empty([{:non_token, _} = nt | rest], prev_real, acc) do
+    add_empty(rest, prev_real, [nt | acc])
   end
 
-  defp add_empty([prec, :union | rest], acc)
-       when prec in [:lparen, :line_start, :string_start, :union] do
-    add_empty([:union | rest], [:empty, prec | acc])
+  defp add_empty([:union | rest], prev_real, acc)
+       when prev_real in [nil, :lparen, :line_start, :string_start, :union] do
+    add_empty(rest, :union, [:union, :empty | acc])
   end
 
-  defp add_empty([:union], acc) do
-    Enum.reverse([:empty, :union | acc])
+  defp add_empty([:rparen | rest], prev_real, acc) when prev_real in [:lparen, :union] do
+    add_empty(rest, :rparen, [:rparen, :empty | acc])
   end
 
-  defp add_empty([:union, suc | rest], acc) when suc in [:rparen, :line_end, :string_end] do
-    add_empty([suc | rest], [:empty, :union | acc])
+  defp add_empty([suc | rest], :union, acc) when suc in [:line_end, :string_end] do
+    add_empty(rest, suc, [suc, :empty | acc])
   end
 
-  defp add_empty([head | rest], acc), do: add_empty(rest, [head | acc])
+  defp add_empty([head | rest], _prev_real, acc) do
+    add_empty(rest, head, [head | acc])
+  end
 
   defp add_concat(tokenized), do: add_concat(tokenized, [])
   defp add_concat([], acc), do: Enum.reverse(acc)
@@ -543,8 +671,30 @@ defmodule MoreStreamData.RegexGen.Tokenizer do
     "(?#{List.to_string(prefix)}"
   end
 
-  defp consume_hex(acc, [?} | rest]), do: {Enum.reverse(acc) |> to_string(), rest}
-  defp consume_hex(acc, [d | rest]), do: consume_hex([d | acc], rest)
+  defp consume_quoted_literals([], acc), do: {acc, []}
+  defp consume_quoted_literals([?\\, ?E | rest], acc), do: {acc, rest}
+
+  defp consume_quoted_literals([ch | rest], acc),
+    do: consume_quoted_literals(rest, [literal(ch) | acc])
+
+  defp octal_digit?(d), do: d in ?0..?7
+
+  defp consume_octal_up_to_two([d1, d2 | rest]) do
+    cond do
+      octal_digit?(d1) and octal_digit?(d2) -> {String.to_integer(<<?0, d1, d2>>, 8), rest}
+      octal_digit?(d1) -> {String.to_integer(<<?0, d1>>, 8), [d2 | rest]}
+      true -> {0, [d1, d2 | rest]}
+    end
+  end
+
+  defp consume_octal_up_to_two([d1 | rest]) do
+    if octal_digit?(d1), do: {String.to_integer(<<?0, d1>>, 8), rest}, else: {0, [d1 | rest]}
+  end
+
+  defp consume_octal_up_to_two([]), do: {0, []}
+
+  defp consume_until_brace(acc, [?} | rest]), do: {Enum.reverse(acc) |> to_string(), rest}
+  defp consume_until_brace(acc, [d | rest]), do: consume_until_brace([d | acc], rest)
 
   defp to_codepoints(str) when is_binary(str) do
     for <<c::utf8 <- str>>, do: c

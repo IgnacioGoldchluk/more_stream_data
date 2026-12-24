@@ -7,10 +7,12 @@
     - Apply `adjust_exp/1` consistently for upper-bounded `{nil, max}` generation and handle `±Infinity` / `NaN` / invalid bounds cleanly
 - `duration/1`:
     - Fix keyword list `:max` option crashing due to updating `:min` instead of `:max`
-    - Combine `:second` and `:microsecond` bounds into total microseconds and validate `min <= max` upfront so overlapping sub-second ranges no longer crash
+    - Combine `:second` and `:microsecond` bounds into total microseconds, promote precision when generating non-zero microseconds, and validate `min <= max` upfront
     - Include `:week` and microsecond precision `0..6` in unbounded `duration/0` and clarify bound documentation
 - `ip_address/1`:
     - Validate CIDR prefix length bounds (`0..32` for IPv4, `0..128` for IPv6) and reject invalid option types with `ArgumentError`
+- `time/1` & `more_integer/1`:
+    - Validate that `:min` / `:max` options have the expected `Time` / `integer` types, raising `ArgumentError` on invalid inputs
 - `datetime/1`:
     - Validate `:min <= :max` (including sub-second bounds) and generate bounded ranges with microsecond precision
     - Make unbounded `datetime/0` deterministic by anchoring to a fixed epoch (`~U[2000-01-01 00:00:00Z]`) instead of `DateTime.utc_now/0`
@@ -19,31 +21,35 @@
 - `domain/1`:
     - Always generate at least one subdomain label (preventing bare TLDs without a dot)
 - `email/1`:
-    - Enforce `:max_length` when custom `:domains` are provided and clamp generated domain `:max_length` to avoid crashing when `:max_length >= 258`
+    - Enforce `:max_length` when custom `:domains` are provided (generating the custom domain first to avoid `FilterTooNarrowError` on tight lengths) and clamp generated domain `:max_length` to avoid crashing when `:max_length >= 258`
 - `sample/2`:
     - Validate non-negative `:min_length` / `:max_length` and ensure `:min_length <= length(enum)`
 - `from_regex/2`:
     - Fix `\h` / `\H` to include horizontal tab (`\t`)
     - Fix negative character classes `[^...]` for `\v`/`\V`, `:character_set`, `:caseless` (`/i`), and empty complements
-    - Fix trailing and union-adjacent negative lookarounds (`a(?!b)`, `(a(?!b)|c)`) crashing AST parsing, and run zero-width assertion filtering after anchor expansion
+    - Fix trailing, union-adjacent, and lookaround-only negative lookarounds (`a(?!b)`, `(a(?!b)|c)`, `a((?!b))c`, `((?!a)|b)`) crashing AST parsing, and run zero-width assertion filtering after anchor expansion
+    - Fix character class parsing for leading `]` (`[]a]`, `[^]a]`), hex/octal escapes inside classes (`[\x20]`, `[\012]`), escaped range endpoints (`[A-\]]`, `[\t-z]`, `[\--a]`), and POSIX character classes (`[[:alpha:]]`, `[[:^digit:]]`)
+    - Fix octal escapes (`\012`, `\o{...}`), add `\Q...\E` literal quoting, and match PCRE2 `(?#...)` comment termination at the first `)`
     - Fix `{m,n}` repetition parsing for unanchored braces (`a{foo}b{3}`), `{}` / `{,}`, and possessive quantifiers (`*+`, `++`, `?+`, `{m,n}+`)
     - Fix empty unions (`|a`, `a|`, `a||b`, `(|)`, `^a|$`) and empty groups (`a()b`)
     - Fix `\cX` control character escapes and 0–2 digit `\x` hex escapes
     - Fix `/x` extended mode stripping `#`, `\n`, escaped whitespace, `\]`, `\\#`, and inline comments containing `[` or `#`
     - Fix atomic groups `(?>...)` with nested groups or escaped pipes and lookarounds containing character classes
     - Fix `AST.merge_concat/2` tuple pattern so literals collapse after anchors and meta sequences
-    - Fix `:max_length` validation for exact quantifiers `{m}`, multi-part concatenations, infeasible union branch pruning, and short multiline prefix slicing
+    - Fix `:max_length` validation for exact quantifiers `{m}`, multi-part concatenations, infeasible union branch pruning, zero-minimum quantifiers (`(a?){5}`), and short multiline prefix slicing
+    - Validate `:character_set` option upfront (`:all` or `:printable`)
     - Support Python-style named groups `(?P<name>...)` and raise `UnsupportedToken` cleanly for inline modifiers, PCRE verbs, `\B`, and non-ASCII invalid ranges/escapes
     - Emit a warning when the unsupported `/u` modifier is used
 
 ### Internal
+- Precompute complement codepoint sets at compile time in `MoreStreamData.RegexGen.Strategy` to avoid per-character `StreamData.filter/2` and `MapSet` allocations
 - Precompile IANA special IP ranges and use bitstring matching in `ip_address/1`
-- Replace regex compilation in `MoreStreamData.Domain.label_gen/1` with direct `StreamData` combinators, precompute TLD length buckets at compile time, and cap label count in `domain/1`
+- Replace regex compilation in `MoreStreamData.Domain.label_gen/1` with direct `StreamData` combinators, precompute TLD length buckets at compile time, cap label count in `domain/1`, and remove redundant domain filtering in `email/1`
 - Flatten regex `:concat` and `:union` AST nodes to n-ary lists for uniform union sampling and linear concatenation, and propagate `:max_length` length budgets through `Strategy`
-- Hoist `url/0`'s printable ASCII list to a module attribute and replace `StreamData.bind/2` + `StreamData.constant/1` with `StreamData.map/2` across generators
+- Hoist `url/0`'s printable ASCII list to a module attribute, refine zero-spanning exponent selection in `decimal/1`, and replace `StreamData.bind/2` + `StreamData.constant/1` with `StreamData.map/2` across generators
 - Fix broken typespecs, documentation links/examples, and test assertions
 
-### 0.8.1 [2026-05-12]
+## 0.8.1 [2026-05-12]
 - `from_regex/2`:
     - Add `:max_length` hint option
 

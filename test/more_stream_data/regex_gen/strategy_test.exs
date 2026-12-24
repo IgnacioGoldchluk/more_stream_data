@@ -2,7 +2,17 @@ defmodule MoreStreamData.RegexGen.StrategyTest do
   use ExUnit.Case
   use ExUnitProperties
 
+  import ExUnit.CaptureIO
+
   alias MoreStreamData.RegexGen.Strategy
+
+  describe "options validation" do
+    test "raises on invalid character_set" do
+      assert_raise ArgumentError, ~r/character_set/, fn ->
+        Strategy.from_regex(~r/./, character_set: :invalid)
+      end
+    end
+  end
 
   describe "max_length option" do
     test "raises if max_length is not a positive number" do
@@ -57,6 +67,41 @@ defmodule MoreStreamData.RegexGen.StrategyTest do
       check all str <- Strategy.from_regex(pattern, max_length: 8, character_set: :printable) do
         assert String.length(str) <= 8
         assert Regex.match?(pattern, str)
+      end
+    end
+
+    test "handles zero-minimum quantifiers with q_min > max_length without reversed range warning" do
+      pattern = ~r/^(a?){5}$/
+
+      stderr =
+        capture_io(:stderr, fn ->
+          for str <- Enum.take(Strategy.from_regex(pattern, max_length: 3), 10) do
+            assert String.length(str) <= 3
+            assert Regex.match?(pattern, str)
+          end
+        end)
+
+      assert stderr == ""
+    end
+  end
+
+  describe "character class and escape regressions" do
+    test "leading ']', POSIX classes, octal escapes, \\Q...\\E, and lookaround-only groups generate matching strings" do
+      patterns = [
+        ~r/^[]a]$/,
+        ~r/^[^]a]$/,
+        ~r/^[[:alpha:]]+$/,
+        ~r/^[[:^digit:]]$/,
+        ~r/^\012$/,
+        ~r/^\Qa.b[1]+\E$/,
+        ~r/a((?!b))c/,
+        ~r/((?!a)|b)/
+      ]
+
+      for pattern <- patterns do
+        for str <- Enum.take(Strategy.from_regex(pattern, character_set: :printable), 10) do
+          assert Regex.match?(pattern, str)
+        end
       end
     end
   end

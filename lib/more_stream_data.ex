@@ -260,6 +260,14 @@ defmodule MoreStreamData do
     min = Keyword.get_lazy(opts, :min, &min_time/0)
     max = Keyword.get_lazy(opts, :max, &max_time/0)
 
+    unless is_struct(min, Time) do
+      raise ArgumentError, ":min must be a Time struct, got: #{inspect(min)}"
+    end
+
+    unless is_struct(max, Time) do
+      raise ArgumentError, ":max must be a Time struct, got: #{inspect(max)}"
+    end
+
     if Time.after?(min, max) do
       raise ArgumentError, "min time > max time: #{min} > #{max}"
     end
@@ -291,11 +299,20 @@ defmodule MoreStreamData do
 
   def more_integer(opts) when is_list(opts) do
     case {opts[:min], opts[:max]} do
-      {nil, nil} -> StreamData.integer()
-      {nil, max} -> StreamData.non_negative_integer() |> StreamData.map(&(max - &1))
-      {min, nil} -> StreamData.non_negative_integer() |> StreamData.map(&(&1 + min))
-      {min, max} when min <= max -> more_integer(min..max)
-      {min, max} -> raise ArgumentError, "invalid range: min #{min}, max #{max}"
+      {nil, nil} ->
+        StreamData.integer()
+
+      {nil, max} when is_integer(max) ->
+        StreamData.non_negative_integer() |> StreamData.map(&(max - &1))
+
+      {min, nil} when is_integer(min) ->
+        StreamData.non_negative_integer() |> StreamData.map(&(&1 + min))
+
+      {min, max} when is_integer(min) and is_integer(max) and min <= max ->
+        more_integer(min..max)
+
+      {min, max} ->
+        raise ArgumentError, "invalid range: min #{inspect(min)}, max #{inspect(max)}"
     end
   end
 
@@ -631,7 +648,7 @@ defmodule MoreStreamData do
 
     cond do
       Decimal.lte?(min, zero) and Decimal.gte?(max, zero) ->
-        top_exp = max(decimal_magnitude(min), decimal_magnitude(max))
+        top_exp = zero_spanning_top_exp(min, max, zero)
         StreamData.non_negative_integer() |> StreamData.map(&(top_exp - &1))
 
       Decimal.gt?(min, zero) ->
@@ -660,6 +677,15 @@ defmodule MoreStreamData do
     diff = Decimal.sub(max, min)
     mag = decimal_magnitude(diff)
     if ceil_at_exp(min, mag) <= floor_at_exp(max, mag), do: mag, else: mag - 1
+  end
+
+  defp zero_spanning_top_exp(min, max, zero) do
+    cond do
+      Decimal.eq?(min, zero) and Decimal.eq?(max, zero) -> 0
+      Decimal.eq?(min, zero) -> decimal_magnitude(max)
+      Decimal.eq?(max, zero) -> decimal_magnitude(min)
+      true -> max(decimal_magnitude(min), decimal_magnitude(max))
+    end
   end
 
   defp find_min_exp_positive(min, precision, max_coef) do
@@ -848,11 +874,12 @@ defmodule MoreStreamData do
       |> StreamData.map(fn {target_us, duration} ->
         target_seconds = div(target_us, 1_000_000)
         rem_us = rem(target_us, 1_000_000)
+        effective_precision = if(rem_us != 0 and precision == 0, do: 6, else: precision)
         normalized = normalize(duration)
 
         duration
         |> Map.put(:second, target_seconds - normalized[:second])
-        |> Map.put(:microsecond, {rem_us, precision})
+        |> Map.put(:microsecond, {rem_us, effective_precision})
       end)
     end
   end
@@ -1097,37 +1124,45 @@ defmodule MoreStreamData do
       raise ArgumentError, ":max_length must be >= 6, got: #{inspect(max_length)}"
     end
 
-    # a@b.cd ->
+    case Keyword.fetch(opts, :domains) do
+      {:ok, domains_gen} -> email_with_custom_domains(domains_gen, max_length)
+      :error -> email_with_default_domains(max_length)
+    end
+  end
 
+  defp email_with_custom_domains(domains_gen, max_length) do
+    domains_gen
+    |> StreamData.filter(fn domain ->
+      String.contains?(domain, ".") and String.length(domain) <= max_length - 2
+    end)
+    |> StreamData.bind(fn domain ->
+      local_max = min(64, max_length - 1 - String.length(domain))
+
+      local_part_gen(local_max)
+      |> StreamData.map(&"#{&1}@#{domain}")
+    end)
+  end
+
+  defp email_with_default_domains(max_length) do
     # Since the shortest domain part is '@b.cd' which contains 5 characters,
     # we cannot generate local parts longer than max_length - 5. Additionally the local
-    # part cannot be longer than 64 characters
-    email_chars()
-    |> StreamData.string(min_length: 1, max_length: min(64, max_length - 5))
-    |> StreamData.bind_filter(fn local_non_validated ->
-      local = String.trim(local_non_validated, ".") |> String.replace(~r/\.{2,}/, ".")
+    # part cannot be longer than 64 characters.
+    local_part_gen(min(64, max_length - 5))
+    |> StreamData.bind(fn local ->
+      domain_max_length = min(255, max_length - 1 - String.length(local))
 
-      if local == "" do
-        :skip
-      else
-        # Ensure there is at least one dot in the email. Although "john@com" is technically valid,
-        # it is not practically valid, and we always want "john@${a}.${b}".
-        # For the domain length, we have to subtract the local part, and 1 extra value for @
-        domain_max_length = max_length - 1 - String.length(local)
-
-        gen =
-          opts
-          |> Keyword.get_lazy(:domains, fn ->
-            domain(max_length: min(255, domain_max_length))
-          end)
-          |> StreamData.filter(fn domain ->
-            String.contains?(domain, ".") and String.length(domain) <= domain_max_length
-          end)
-          |> StreamData.map(&"#{local}@#{&1}")
-
-        {:cont, gen}
-      end
+      domain(max_length: domain_max_length)
+      |> StreamData.map(&"#{local}@#{&1}")
     end)
+  end
+
+  defp local_part_gen(max_length) do
+    email_chars()
+    |> StreamData.string(min_length: 1, max_length: max_length)
+    |> StreamData.map(fn raw ->
+      raw |> String.trim(".") |> String.replace(~r/\.{2,}/, ".")
+    end)
+    |> StreamData.filter(&(&1 != ""))
   end
 
   defp email_chars do

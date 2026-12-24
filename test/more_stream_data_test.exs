@@ -95,6 +95,9 @@ defmodule MoreStreamDataTest do
       assert_raise ArgumentError, fn ->
         Enum.take(time(min: ~T[08:02:03], max: ~T[03:04:05]), 1)
       end
+
+      assert_raise ArgumentError, fn -> time(min: :invalid) end
+      assert_raise ArgumentError, fn -> time(max: "12:00:00") end
     end
 
     property "generates free values when min and max are not specified" do
@@ -274,6 +277,9 @@ defmodule MoreStreamDataTest do
       assert_raise ArgumentError, fn ->
         Enum.take(more_integer(min: 100, max: 10), 1)
       end
+
+      assert_raise ArgumentError, fn -> more_integer(min: 1.5) end
+      assert_raise ArgumentError, fn -> more_integer(max: 2.5) end
     end
 
     property "passing :min and :max generates ranges" do
@@ -388,6 +394,13 @@ defmodule MoreStreamDataTest do
         now = DateTime.utc_now()
         refute DateTime.shift(now, min) |> DateTime.after?(DateTime.shift(now, dur))
         refute DateTime.shift(now, max) |> DateTime.before?(DateTime.shift(now, dur))
+      end
+    end
+
+    property "bounded duration never pairs non-zero microseconds with precision 0" do
+      check all dur <- duration(min: [second: 1], max: [second: 2]) do
+        {us, precision} = dur.microsecond
+        refute us != 0 and precision == 0
       end
     end
 
@@ -590,6 +603,13 @@ defmodule MoreStreamDataTest do
 
       check all email <- email(domains: domains, max_length: 10) do
         assert String.length(email) <= 10
+      end
+    end
+
+    property "enforces tight max_length with constant custom domain without failing" do
+      check all email <- email(domains: StreamData.constant("outlook.com"), max_length: 13) do
+        assert String.length(email) <= 13
+        assert String.ends_with?(email, "@outlook.com")
       end
     end
 
