@@ -8,7 +8,7 @@
 - `duration/1`:
     - Fix keyword list `:max` option crashing due to updating `:min` instead of `:max`
     - Combine `:second` and `:microsecond` bounds into total microseconds, promote precision when generating non-zero microseconds, and validate `min <= max` upfront
-    - Include `:week` and microsecond precision `0..6` in unbounded `duration/0` and clarify bound documentation
+    - Include `:week` and microsecond precision `0..6` in unbounded `duration/0` and document independent month/time bound normalization
 - `ip_address/1`:
     - Validate CIDR prefix length bounds (`0..32` for IPv4, `0..128` for IPv6) and reject invalid option types with `ArgumentError`
 - `time/1` & `more_integer/1`:
@@ -20,8 +20,9 @@
     - Validate upfront when `:exclude_min?` / `:exclude_max?` produce an empty range or invalid options
 - `domain/1`:
     - Always generate at least one subdomain label (preventing bare TLDs without a dot)
+    - Enforce RFC-1035 maximum dotted domain length of 253 characters (instead of 255)
 - `email/1`:
-    - Enforce `:max_length` when custom `:domains` are provided (generating the custom domain first to avoid `FilterTooNarrowError` on tight lengths) and clamp generated domain `:max_length` to avoid crashing when `:max_length >= 258`
+    - Enforce `:max_length` when custom `:domains` are provided (generating the custom domain first to avoid `FilterTooNarrowError` on tight lengths) and clamp generated domain `:max_length` to 253 to avoid crashing when `:max_length >= 256`
 - `sample/2`:
     - Validate non-negative `:min_length` / `:max_length` and ensure `:min_length <= length(enum)`
 - `from_regex/2`:
@@ -33,7 +34,9 @@
     - Fix `{m,n}` repetition parsing for unanchored braces (`a{foo}b{3}`), `{}` / `{,}`, and possessive quantifiers (`*+`, `++`, `?+`, `{m,n}+`)
     - Fix empty unions (`|a`, `a|`, `a||b`, `(|)`, `^a|$`) and empty groups (`a()b`)
     - Fix `\cX` control character escapes and 0–2 digit `\x` hex escapes
-    - Fix `/x` extended mode stripping `#`, `\n`, escaped whitespace, `\]`, `\\#`, and inline comments containing `[` or `#`
+    - Fix `/x` extended mode stripping `#`, `\n`, escaped whitespace, `\]`, `\\#`, POSIX classes, `\Q...\E` quoted literals, and inline comments containing `[` or `#`
+    - Push ASCII case-insensitivity (`/i`) into AST character generation instead of post-hoc `Utils.recase/1`, preventing corruption of non-ASCII literals (`ß`, `µ`, `é`) and fixing nested negated POSIX classes (`[^[:^lower:]]`) under `/i`
+    - Allow `\r` for `.` without `/s` in PCRE default `LF` mode
     - Fix atomic groups `(?>...)` with nested groups or escaped pipes and lookarounds containing character classes
     - Fix `AST.merge_concat/2` tuple pattern so literals collapse after anchors and meta sequences
     - Fix `:max_length` validation for exact quantifiers `{m}`, multi-part concatenations, infeasible union branch pruning, zero-minimum quantifiers (`(a?){5}`), and short multiline prefix slicing

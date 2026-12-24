@@ -382,6 +382,10 @@ defmodule MoreStreamDataTest do
       end
 
       assert_raise ArgumentError, fn ->
+        duration(min: [month: 1, second: 100], max: [month: 2, second: 10])
+      end
+
+      assert_raise ArgumentError, fn ->
         duration(min: :invalid)
       end
     end
@@ -499,7 +503,7 @@ defmodule MoreStreamDataTest do
   describe "domain/1" do
     property "unbounded domain generates labels and domains according to RFC-1035" do
       check all dom <- domain() do
-        assert String.length(dom) <= 255
+        assert String.length(dom) <= 253
         assert String.contains?(dom, ".")
         [_tld | labels] = String.split(dom, ".") |> Enum.reverse()
         assert labels != []
@@ -520,7 +524,7 @@ defmodule MoreStreamDataTest do
     end
 
     property "does not generate domains longer than :max_length" do
-      check all max_length <- StreamData.integer(4..255), dom <- domain(max_length: max_length) do
+      check all max_length <- StreamData.integer(4..253), dom <- domain(max_length: max_length) do
         assert String.length(dom) <= max_length
       end
     end
@@ -533,12 +537,20 @@ defmodule MoreStreamDataTest do
       end
     end
 
-    test "raises if max_length is not between 4.255" do
-      assert_raise ArgumentError, ":max_length must be between [4, 255], got: 3", fn ->
+    test "raises if max_length is not between 4..253" do
+      assert_raise ArgumentError, ":max_length must be between [4, 253], got: 3", fn ->
         domain(max_length: 3) |> Enum.take(1)
       end
 
-      assert_raise ArgumentError, ":max_length must be between [4, 255], got: 512", fn ->
+      assert_raise ArgumentError, ":max_length must be between [4, 253], got: 254", fn ->
+        domain(max_length: 254) |> Enum.take(1)
+      end
+
+      assert_raise ArgumentError, ":max_length must be between [4, 253], got: 255", fn ->
+        domain(max_length: 255) |> Enum.take(1)
+      end
+
+      assert_raise ArgumentError, ":max_length must be between [4, 253], got: 512", fn ->
         domain(max_length: 512) |> Enum.take(1)
       end
     end
@@ -613,9 +625,9 @@ defmodule MoreStreamDataTest do
       end
     end
 
-    test "accepts max_length >= 258 without crashing domain/1" do
-      for email <- Enum.take(email(max_length: 260), 10) do
-        assert String.length(email) <= 260
+    test "accepts max_length >= 256 without crashing domain/1" do
+      for max_len <- [256, 260], email <- Enum.take(email(max_length: max_len), 10) do
+        assert String.length(email) <= max_len
         assert String.contains?(email, "@")
       end
     end

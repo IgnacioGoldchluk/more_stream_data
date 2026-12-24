@@ -4,7 +4,6 @@ defmodule MoreStreamData.RegexGen.Strategy do
   require Logger
 
   alias MoreStreamData.RegexGen.{AST, Tokenizer}
-  alias MoreStreamData.Utils
 
   alias MoreStreamData.RegexGen.Tokenizer.{Metadata, Tokens}
 
@@ -21,7 +20,7 @@ defmodule MoreStreamData.RegexGen.Strategy do
   @blanks [?\s, ?\t]
   @whitespace ~c"\r\n\t\v\f\s"
   @verticals [?\n, ?\v, ?\r, ?\f]
-  @newlines [?\n, ?\r]
+  @newlines [?\n]
 
   @non_digit_all @extended_ascii -- @digits
   @non_digit_printable @extended_ascii_printable -- @digits
@@ -81,7 +80,6 @@ defmodule MoreStreamData.RegexGen.Strategy do
     ast
     |> from_ast(options, max_length)
     |> StreamData.map(&to_string_and_metadata(&1, options))
-    |> apply_caseless(options)
     |> apply_anchors(options)
     |> filter_if_zero_width_assertions(non_tokens, regex)
     |> filter_length(max_length)
@@ -108,7 +106,14 @@ defmodule MoreStreamData.RegexGen.Strategy do
   end
 
   defp from_ast(:empty, _opts, _budget), do: StreamData.constant([])
-  defp from_ast({:literal, value}, _opts, _budget), do: StreamData.constant(value)
+
+  defp from_ast({:literal, value}, opts, _budget) do
+    if :caseless in opts[:regex_opts] do
+      caseless_literal(value)
+    else
+      StreamData.constant(value)
+    end
+  end
 
   defp from_ast({:union, branches}, opts, nil) do
     branches |> Enum.map(&from_ast(&1, opts, nil)) |> StreamData.one_of()
@@ -170,7 +175,13 @@ defmodule MoreStreamData.RegexGen.Strategy do
     end
   end
 
-  defp from_ast({:range, {low, high}}, _, _), do: StreamData.integer(low..high)
+  defp from_ast({:range, {low, high}}, opts, _) do
+    if :caseless in opts[:regex_opts] do
+      caseless_range(low, high)
+    else
+      StreamData.integer(low..high)
+    end
+  end
 
   defp from_ast({:character_class, :positive, set}, opts, _) do
     set |> Enum.map(&from_ast(&1, opts, nil)) |> StreamData.one_of()
@@ -178,11 +189,8 @@ defmodule MoreStreamData.RegexGen.Strategy do
 
   defp from_ast({:character_class, :negative, set}, opts, _) do
     base = all_values(opts[:character_set])
-    excluded = all_values(set, base)
-
-    excluded =
-      if :caseless in opts[:regex_opts], do: expand_caseless(excluded), else: excluded
-
+    caseless? = :caseless in opts[:regex_opts]
+    excluded = all_values(set, base, caseless?)
     allowed = MapSet.difference(base, excluded)
 
     if MapSet.size(allowed) == 0 do
@@ -341,28 +349,44 @@ defmodule MoreStreamData.RegexGen.Strategy do
   defp non_newline_chars(:all), do: @non_newline_all
   defp non_newline_chars(:printable), do: @non_newline_printable
 
-  defp all_values(classes, base) when is_list(classes) do
-    classes |> Enum.map(&all_values(&1, base)) |> Enum.reduce(&MapSet.union/2)
+  defp all_values(classes, base, caseless?) when is_list(classes) do
+    classes |> Enum.map(&all_values(&1, base, caseless?)) |> Enum.reduce(&MapSet.union/2)
   end
 
-  defp all_values({:meta_sequence, :digit}, _base), do: @digit_set
-  defp all_values({:meta_sequence, :non_digit}, base), do: not_values(@digit_set, base)
-  defp all_values({:meta_sequence, :space}, _base), do: @space_set
-  defp all_values({:meta_sequence, :non_space}, base), do: not_values(@space_set, base)
-  defp all_values({:meta_sequence, :word}, _base), do: @word_set
-  defp all_values({:meta_sequence, :non_word}, base), do: not_values(@word_set, base)
-  defp all_values({:meta_sequence, :blank}, _base), do: @blank_set
-  defp all_values({:meta_sequence, :non_blank}, base), do: not_values(@blank_set, base)
-  defp all_values({:meta_sequence, :vertical_space}, _base), do: @vertical_set
+  defp all_values({:meta_sequence, :digit}, _base, _caseless?), do: @digit_set
 
-  defp all_values({:meta_sequence, :non_vertical_space}, base),
+  defp all_values({:meta_sequence, :non_digit}, base, _caseless?),
+    do: not_values(@digit_set, base)
+
+  defp all_values({:meta_sequence, :space}, _base, _caseless?), do: @space_set
+
+  defp all_values({:meta_sequence, :non_space}, base, _caseless?),
+    do: not_values(@space_set, base)
+
+  defp all_values({:meta_sequence, :word}, _base, _caseless?), do: @word_set
+  defp all_values({:meta_sequence, :non_word}, base, _caseless?), do: not_values(@word_set, base)
+  defp all_values({:meta_sequence, :blank}, _base, _caseless?), do: @blank_set
+
+  defp all_values({:meta_sequence, :non_blank}, base, _caseless?),
+    do: not_values(@blank_set, base)
+
+  defp all_values({:meta_sequence, :vertical_space}, _base, _caseless?), do: @vertical_set
+
+  defp all_values({:meta_sequence, :non_vertical_space}, base, _caseless?),
     do: not_values(@vertical_set, base)
 
-  defp all_values({:character_class, :negative, set}, base),
-    do: not_values(all_values(set, base), base)
+  defp all_values({:character_class, :negative, set}, base, caseless?),
+    do: not_values(all_values(set, base, caseless?), base)
 
-  defp all_values({:range, {low, high}}, _base), do: MapSet.new(low..high)
-  defp all_values({:literal, val}, _base), do: MapSet.new([val])
+  defp all_values({:range, {low, high}}, _base, true),
+    do: low..high |> MapSet.new() |> expand_caseless()
+
+  defp all_values({:range, {low, high}}, _base, false), do: MapSet.new(low..high)
+
+  defp all_values({:literal, val}, _base, true),
+    do: [val] |> MapSet.new() |> expand_caseless()
+
+  defp all_values({:literal, val}, _base, false), do: MapSet.new([val])
 
   defp all_values(:printable), do: @printable_ascii_set
   defp all_values(:all), do: @all_ascii_set
@@ -378,16 +402,59 @@ defmodule MoreStreamData.RegexGen.Strategy do
     end)
   end
 
-  # Modifiers and metadata
-  defp apply_caseless(regex_metadata_gen, opts) do
-    if :caseless in opts[:regex_opts] do
-      StreamData.bind(regex_metadata_gen, fn {regex_val, metadata} ->
-        StreamData.tuple({Utils.recase(regex_val), StreamData.constant(metadata)})
-      end)
+  defp ascii_letter?(c), do: c in ?a..?z or c in ?A..?Z
+
+  defp caseless_char(c) when c in ?a..?z, do: StreamData.member_of([c, c - 32])
+  defp caseless_char(c) when c in ?A..?Z, do: StreamData.member_of([c, c + 32])
+  defp caseless_char(c), do: StreamData.constant(c)
+
+  defp caseless_literal(char) when is_integer(char), do: caseless_char(char)
+
+  defp caseless_literal(chars) when is_list(chars) do
+    if Enum.any?(chars, &ascii_letter?/1) do
+      chars |> Enum.map(&caseless_char/1) |> StreamData.fixed_list()
     else
-      regex_metadata_gen
+      StreamData.constant(chars)
     end
   end
+
+  defp caseless_range(low, high) do
+    upper_extra = shifted_overlap_outside({low, high}, {?a, ?z}, -32)
+    lower_extra = shifted_overlap_outside({low, high}, {?A, ?Z}, 32)
+
+    case [{low, high} | upper_extra ++ lower_extra] do
+      [{lo, hi}] ->
+        StreamData.integer(lo..hi)
+
+      ranges ->
+        ranges
+        |> Enum.map(fn {lo, hi} -> {hi - lo + 1, StreamData.integer(lo..hi)} end)
+        |> StreamData.frequency()
+    end
+  end
+
+  defp shifted_overlap_outside({low, high}, {ref_lo, ref_hi}, delta) do
+    lo = max(low, ref_lo)
+    hi = min(high, ref_hi)
+
+    if lo <= hi do
+      subtract_range({lo + delta, hi + delta}, {low, high})
+    else
+      []
+    end
+  end
+
+  defp subtract_range({a1, a2}, {b1, b2}) do
+    cond do
+      b2 < a1 or b1 > a2 -> [{a1, a2}]
+      b1 <= a1 and b2 >= a2 -> []
+      b1 <= a1 -> [{b2 + 1, a2}]
+      b2 >= a2 -> [{a1, b1 - 1}]
+      true -> [{a1, b1 - 1}, {b2 + 1, a2}]
+    end
+  end
+
+  # Modifiers and metadata
 
   defp apply_anchors(regex_metadata_gen, opts) do
     if is_nil(opts[:max_length]) do
@@ -494,10 +561,33 @@ defmodule MoreStreamData.RegexGen.Strategy do
     strip_ext(rest, :comment, acc)
   end
 
+  # Quoted literal \Q...\E — keep everything verbatim until \E
+  defp strip_ext(<<?\\, ?E, rest::binary>>, {:quoted, return_state}, acc) do
+    strip_ext(rest, return_state, [?E, ?\\ | acc])
+  end
+
+  defp strip_ext(<<chr, rest::binary>>, {:quoted, return_state}, acc) do
+    strip_ext(rest, {:quoted, return_state}, [chr | acc])
+  end
+
   # Inside character class [...] — keep everything verbatim (including #, \n, whitespace)
-  # Handle escaped characters like \] and \\ so \] does not exit :class prematurely
+  # Handle \Q...\E, POSIX classes [:...:], and escaped characters like \] and \\
+  defp strip_ext(<<?\\, ?Q, rest::binary>>, :class, acc) do
+    strip_ext(rest, {:quoted, :class}, [?Q, ?\\ | acc])
+  end
+
   defp strip_ext(<<?\\, chr, rest::binary>>, :class, acc) do
     strip_ext(rest, :class, [chr, ?\\ | acc])
+  end
+
+  defp strip_ext(<<?[, ?:, rest::binary>>, :class, acc) do
+    case consume_ext_posix(rest, [?:, ?[]) do
+      {:ok, posix_acc, remaining} ->
+        strip_ext(remaining, :class, posix_acc ++ acc)
+
+      :error ->
+        strip_ext(rest, :class, [?:, ?[ | acc])
+    end
   end
 
   defp strip_ext(<<?], rest::binary>>, :class, acc) do
@@ -509,6 +599,10 @@ defmodule MoreStreamData.RegexGen.Strategy do
   end
 
   # Normal state
+  defp strip_ext(<<?\\, ?Q, rest::binary>>, :normal, acc) do
+    strip_ext(rest, {:quoted, :normal}, [?Q, ?\\ | acc])
+  end
+
   # '#' can be added directly since it has no special meaning outside /x mode
   defp strip_ext(<<?\\, ?#, rest::binary>>, :normal, acc) do
     strip_ext(rest, :normal, [?# | acc])
@@ -556,6 +650,21 @@ defmodule MoreStreamData.RegexGen.Strategy do
   defp strip_ext(<<chr, rest::binary>>, :normal, acc) do
     strip_ext(rest, :normal, [chr | acc])
   end
+
+  defp consume_ext_posix(<<?^, rest::binary>>, acc),
+    do: consume_ext_posix_name(rest, [?^ | acc], 0)
+
+  defp consume_ext_posix(rest, acc), do: consume_ext_posix_name(rest, acc, 0)
+
+  defp consume_ext_posix_name(<<?:, ?], rest::binary>>, acc, len) when len > 0 do
+    {:ok, [?], ?: | acc], rest}
+  end
+
+  defp consume_ext_posix_name(<<c, rest::binary>>, acc, len) when c in ?a..?z do
+    consume_ext_posix_name(rest, [c | acc], len + 1)
+  end
+
+  defp consume_ext_posix_name(_rest, _acc, _len), do: :error
 
   defp ascii_string(:all), do: StreamData.string(@extended_ascii)
   defp ascii_string(:printable), do: StreamData.string(@extended_ascii_printable)

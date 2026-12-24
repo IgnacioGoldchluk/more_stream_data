@@ -170,12 +170,24 @@ defmodule MoreStreamData.RegexGen.StrategyTest do
     end
   end
 
-  property "'.' generates anything except for line breaks" do
-    check all str <- Strategy.from_regex("^.+$", character_set: :printable) do
+  property "'.' generates anything except for '\\n' in default LF mode" do
+    pattern = ~r/^.+$/
+
+    check all str <- Strategy.from_regex(pattern, character_set: :printable) do
+      assert Regex.match?(pattern, str)
+
       str
       |> String.graphemes()
-      |> Enum.each(fn c -> refute Enum.member?(["\n", "\r"], c) end)
+      |> Enum.each(fn c -> refute c == "\n" end)
     end
+  end
+
+  test "'.' in default LF mode can generate '\\r' and matches PCRE" do
+    pattern = ~r/^.{200}$/
+    samples = Strategy.from_regex(pattern, character_set: :printable) |> Enum.take(20)
+
+    assert Enum.all?(samples, &Regex.match?(pattern, &1))
+    assert Enum.any?(samples, &String.contains?(&1, "\r"))
   end
 
   describe "character class" do
@@ -315,6 +327,34 @@ defmodule MoreStreamData.RegexGen.StrategyTest do
         assert Regex.match?(pattern, str)
       end
     end
+
+    property "nested negated POSIX class respects caseless (/i) modifier" do
+      pattern = ~r/^[^[:^lower:]]$/i
+
+      check all str <- Strategy.from_regex(pattern, []) do
+        assert Regex.match?(pattern, str)
+      end
+    end
+  end
+
+  describe "caseless (/i) generation" do
+    test "does not corrupt non-ASCII literals like ß, µ, or é" do
+      for pattern <- [~r/^ß$/i, ~r/^µ$/i, ~r/^é$/i] do
+        for str <- Enum.take(Strategy.from_regex(pattern, []), 20) do
+          assert Regex.match?(pattern, str)
+          assert String.length(str) == 1
+        end
+      end
+    end
+
+    test "expands ASCII literals, ranges, and POSIX classes case-insensitively" do
+      for pattern <- [~r/^abc123$/i, ~r/^[a-c]$/i, ~r/^[Z-a]$/i, ~r/^[A-d]$/i, ~r/^[[:lower:]]$/i] do
+        samples = Strategy.from_regex(pattern, []) |> Enum.take(50)
+        assert Enum.all?(samples, &Regex.match?(pattern, &1))
+        assert Enum.any?(samples, &(&1 != String.downcase(&1)))
+        assert Enum.any?(samples, &(&1 != String.upcase(&1)))
+      end
+    end
   end
 
   describe "meta sequences" do
@@ -423,6 +463,17 @@ defmodule MoreStreamData.RegexGen.StrategyTest do
       assert Strategy.remove_extended("^\\\\# comment\n$") == "^\\\\$"
       assert Strategy.remove_extended("^[a\\]#]$") == "^[a\\]#]$"
       assert Strategy.remove_extended("(?# [ # ) a") == "(?# [ # )a"
+    end
+
+    test "preserves POSIX classes and \\Q...\\E quoted literals in extended mode" do
+      assert Strategy.remove_extended("^[[:alpha:] #]$") == "^[[:alpha:] #]$"
+      assert Strategy.remove_extended("^\\Q a # b \\E$") == "^\\Q a # b \\E$"
+
+      for pattern <- [~r/^[[:alpha:] #]$/x, ~r/^\Q a # b \E$/x] do
+        for str <- Enum.take(Strategy.from_regex(pattern, []), 10) do
+          assert Regex.match?(pattern, str)
+        end
+      end
     end
   end
 end

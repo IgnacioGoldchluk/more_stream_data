@@ -788,6 +788,11 @@ defmodule MoreStreamData do
   bounds. Because `%Duration{}` fields default to `0`, passing `min: [week: 5]` also sets
   a `month >= 0` lower bound (so positive `:year` and `:month` values may be generated).
 
+  Months (`:year` / `:month`) and time (`:week` through `:microsecond`) are bounded independently
+  because months have no fixed length without a reference calendar or date. Consequently, `:min`
+  must be less than or equal to `:max` in both dimensions separately; cross-dimension bounds such
+  as `min: [month: 1, second: 100], max: [month: 2, second: 10]` raise `ArgumentError`.
+
   ## Shrinking
   Shrinks towards zero values. Keep in mind that individual unit fields in `t:Duration.t/0`
   structs can be negative as long as the normalized total respects `:min` and `:max`.
@@ -1003,7 +1008,8 @@ defmodule MoreStreamData do
   ## Options
 
     - `:max_length` - (`t:pos_integer/0`) the maximum length of the entire domain.
-    Must be `4 <= :max_length <= 255` as per RFC-1035. Defaults to `255`.
+    Must be `4 <= :max_length <= 253` as per RFC-1035 (255 octets in wire format corresponds
+    to 253 characters in dotted textual notation). Defaults to `253`.
     - `:max_label_length` - (`t:pos_integer/0`) the maximum length of each subdomain label
     (excluding the top-level domain). Must be `1 <= :max_label_length <= 63` as per RFC-1035.
     Defaults to `63`.
@@ -1021,11 +1027,11 @@ defmodule MoreStreamData do
 
     domain_gen = Domain.domain_gen(max_length)
 
-    # Maximum number of subdomains is 126:
-    # 1 character subdomain, 1 "." character = 252, leaving 3 characters for TLD + "."
+    # Maximum number of subdomains is 125:
+    # 125 1-character subdomains + 125 "." separators = 250, leaving 2-3 chars for TLD (<= 253)
     StreamData.bind(domain_gen, fn tld ->
       remaining = max_length - byte_size(tld) - 1
-      max_labels = min(126, div(max_length - byte_size(tld), 2))
+      max_labels = min(125, div(max_length - byte_size(tld), 2))
       label_gen = Domain.label_gen(min(max_label_length, remaining))
 
       StreamData.list_of(label_gen, min_length: 1, max_length: max_labels)
@@ -1043,12 +1049,12 @@ defmodule MoreStreamData do
   end
 
   defp validate_domain_opts(opts) do
-    opts = Keyword.merge([max_length: 255, max_label_length: 63], opts)
+    opts = Keyword.merge([max_length: 253, max_label_length: 63], opts)
     max_length = opts[:max_length]
     max_label_length = opts[:max_label_length]
 
-    if max_length not in 4..255 do
-      raise ArgumentError, ":max_length must be between [4, 255], got: #{max_length}"
+    if max_length not in 4..253 do
+      raise ArgumentError, ":max_length must be between [4, 253], got: #{max_length}"
     end
 
     if max_label_length not in 1..63 do
@@ -1149,7 +1155,7 @@ defmodule MoreStreamData do
     # part cannot be longer than 64 characters.
     local_part_gen(min(64, max_length - 5))
     |> StreamData.bind(fn local ->
-      domain_max_length = min(255, max_length - 1 - String.length(local))
+      domain_max_length = min(253, max_length - 1 - String.length(local))
 
       domain(max_length: domain_max_length)
       |> StreamData.map(&"#{local}@#{&1}")
