@@ -1,8 +1,13 @@
 ## Unreleased
 
 ### Fixes
+- `decimal/1`:
+    - Fix bounded `[min, max]` generation to cover full fractional precision within the interval instead of only low coefficients
+    - Enforce `:precision` accurately for both unbounded and bounded decimals without rounding past `:max`, and reject impossible precision bounds upfront
+    - Apply `adjust_exp/1` consistently for upper-bounded `{nil, max}` generation and handle `±Infinity` / `NaN` / invalid bounds cleanly
 - `duration/1`:
     - Fix keyword list `:max` option crashing due to updating `:min` instead of `:max`
+    - Combine `:second` and `:microsecond` bounds into total microseconds and validate `min <= max` upfront so overlapping sub-second ranges no longer crash
     - Include `:week` and microsecond precision `0..6` in unbounded `duration/0` and clarify bound documentation
 - `ip_address/1`:
     - Validate CIDR prefix length bounds (`0..32` for IPv4, `0..128` for IPv6) and reject invalid option types with `ArgumentError`
@@ -27,11 +32,15 @@
     - Fix `/x` extended mode stripping `#`, `\n`, escaped whitespace, `\]`, `\\#`, and inline comments containing `[` or `#`
     - Fix atomic groups `(?>...)` with nested groups or escaped pipes and lookarounds containing character classes
     - Fix `AST.merge_concat/2` tuple pattern so literals collapse after anchors and meta sequences
+    - Fix `:max_length` validation for exact quantifiers `{m}`, multi-part concatenations, infeasible union branch pruning, and short multiline prefix slicing
     - Support Python-style named groups `(?P<name>...)` and raise `UnsupportedToken` cleanly for inline modifiers, PCRE verbs, `\B`, and non-ASCII invalid ranges/escapes
     - Emit a warning when the unsupported `/u` modifier is used
 
 ### Internal
-- Replace `StreamData.bind/2` + `StreamData.constant/1` with `StreamData.map/2` in `duration/1`, `domain/1`, `email/1`, and `MoreStreamData.Utils.recase/1`
+- Precompile IANA special IP ranges and use bitstring matching in `ip_address/1`
+- Replace regex compilation in `MoreStreamData.Domain.label_gen/1` with direct `StreamData` combinators, precompute TLD length buckets at compile time, and cap label count in `domain/1`
+- Flatten regex `:concat` and `:union` AST nodes to n-ary lists for uniform union sampling and linear concatenation, and propagate `:max_length` length budgets through `Strategy`
+- Hoist `url/0`'s printable ASCII list to a module attribute and replace `StreamData.bind/2` + `StreamData.constant/1` with `StreamData.map/2` across generators
 - Fix broken typespecs, documentation links/examples, and test assertions
 
 ### 0.8.1 [2026-05-12]

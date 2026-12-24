@@ -4,15 +4,11 @@ defmodule MoreStreamData.RegexGen.ASTTest do
   alias MoreStreamData.RegexGen.{AST, Tokenizer}
 
   describe "parse" do
-    test "parses multiple unions" do
+    test "parses multiple unions into flat n-ary union" do
       pattern = ~r/a|b|c/
 
       expected =
-        {:union,
-         {
-           {:union, {{:literal, ~c"a"}, {:literal, ~c"b"}}},
-           {:literal, ~c"c"}
-         }}
+        {:union, [{:literal, ~c"a"}, {:literal, ~c"b"}, {:literal, ~c"c"}]}
 
       assert matches_ast(pattern, expected)
     end
@@ -21,16 +17,14 @@ defmodule MoreStreamData.RegexGen.ASTTest do
       pattern = ~r/.\d?[A-Z]/
 
       expected =
-        {
-          :concat,
-          {
-            {:concat,
-             {:any_character, {:quantifier, :question, :greedy, {:meta_sequence, :digit}}}},
-            {:character_class, :positive, [range: {65, 90}]}
-          }
-        }
+        {:concat,
+         [
+           :any_character,
+           {:quantifier, :question, :greedy, {:meta_sequence, :digit}},
+           {:character_class, :positive, [range: {65, 90}]}
+         ]}
 
-      matches_ast(pattern, expected)
+      assert matches_ast(pattern, expected)
     end
 
     test "converts a tokenized regex to an AST" do
@@ -38,19 +32,21 @@ defmodule MoreStreamData.RegexGen.ASTTest do
 
       expected =
         {:concat,
-         {{:literal, ~c"a"},
-          {:quantifier, :plus, :greedy, {:union, {{:literal, ~c"a"}, {:literal, ~c"b"}}}}}}
+         [
+           {:literal, ~c"a"},
+           {:quantifier, :plus, :greedy, {:union, [{:literal, ~c"a"}, {:literal, ~c"b"}]}}
+         ]}
 
-      matches_ast(pattern, expected)
+      assert matches_ast(pattern, expected)
     end
 
     test "collapses sequences of literals" do
       pattern = ~r/ab(cd)*/
 
       expected =
-        {:concat, {{:literal, ~c"ab"}, {:quantifier, :star, :greedy, {:literal, ~c"cd"}}}}
+        {:concat, [{:literal, ~c"ab"}, {:quantifier, :star, :greedy, {:literal, ~c"cd"}}]}
 
-      matches_ast(pattern, expected)
+      assert matches_ast(pattern, expected)
     end
 
     test "collapses long sequence of literals" do
@@ -58,30 +54,29 @@ defmodule MoreStreamData.RegexGen.ASTTest do
 
       expected =
         {:concat,
-         {{:literal, ~c"abcdefg"},
-          {:character_class, :negative, [{:literal, ?a}, {:literal, ?b}]}}}
+         [
+           {:literal, ~c"abcdefg"},
+           {:character_class, :negative, [{:literal, ?a}, {:literal, ?b}]}
+         ]}
 
-      matches_ast(pattern, expected)
+      assert matches_ast(pattern, expected)
     end
 
     test "collapses literals after anchors and meta sequences" do
-      assert matches_ast(~r/^abcdefg/, {:concat, {:line_start, {:literal, ~c"abcdefg"}}})
+      assert matches_ast(~r/^abcdefg/, {:concat, [:line_start, {:literal, ~c"abcdefg"}]})
 
       assert matches_ast(
                ~r/\dabcdefg/,
-               {:concat, {{:meta_sequence, :digit}, {:literal, ~c"abcdefg"}}}
+               {:concat, [{:meta_sequence, :digit}, {:literal, ~c"abcdefg"}]}
              )
     end
 
     test "parses empty unions and empty groups" do
-      assert matches_ast(~r/|a/, {:union, {:empty, {:literal, ~c"a"}}})
-      assert matches_ast(~r/a|/, {:union, {{:literal, ~c"a"}, :empty}})
-      assert matches_ast(~r/(|)/, {:union, {:empty, :empty}})
-
-      assert matches_ast(
-               ~r/a()b/,
-               {:concat, {{:concat, {{:literal, ~c"a"}, :empty}}, {:literal, ~c"b"}}}
-             )
+      assert matches_ast(~r/|a/, {:union, [:empty, {:literal, ~c"a"}]})
+      assert matches_ast(~r/a|/, {:union, [{:literal, ~c"a"}, :empty]})
+      assert matches_ast(~r/(|)/, {:union, [:empty, :empty]})
+      assert matches_ast(~r/a()b/, {:literal, ~c"ab"})
+      assert matches_ast(~r/()/, :empty)
     end
   end
 

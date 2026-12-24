@@ -16,10 +16,47 @@ defmodule MoreStreamData.RegexGen.StrategyTest do
     end
 
     test "raises if max_length is impossible" do
-      pattern = ~r/\w{5,10}/
+      assert_raise ArgumentError, ~r/max_length=3 .*/, fn ->
+        Strategy.from_regex(~r/\w{5,10}/, max_length: 3)
+      end
 
       assert_raise ArgumentError, ~r/max_length=3 .*/, fn ->
-        Strategy.from_regex(pattern, max_length: 3)
+        Strategy.from_regex(~r/^b{10}$/, max_length: 3)
+      end
+
+      assert_raise ArgumentError, ~r/max_length=3 .*/, fn ->
+        Strategy.from_regex(~r/^a{2}b{2}$/, max_length: 3)
+      end
+
+      assert_raise ArgumentError, ~r/max_length=10 .*/, fn ->
+        Strategy.from_regex(~r/^(abc){5}$/, max_length: 10)
+      end
+    end
+
+    test "prunes infeasible union branches when max_length allows another branch" do
+      samples = Strategy.from_regex(~r/^(a|b{10,12})$/, max_length: 3) |> Enum.take(10)
+      assert Enum.all?(samples, &(&1 == "a"))
+    end
+
+    property "propagates length budget across multiple quantifiers and variable groups" do
+      pattern1 = ~r/^\w+-\w+-\w+$/
+      pattern2 = ~r/^(a+b){1,4}$/
+
+      check all s1 <- Strategy.from_regex(pattern1, max_length: 8),
+                s2 <- Strategy.from_regex(pattern2, max_length: 8) do
+        assert String.length(s1) <= 8
+        assert Regex.match?(pattern1, s1)
+        assert String.length(s2) <= 8
+        assert Regex.match?(pattern2, s2)
+      end
+    end
+
+    property "respects max_length with multiline anchors" do
+      pattern = ~r/^abc$/m
+
+      check all str <- Strategy.from_regex(pattern, max_length: 8, character_set: :printable) do
+        assert String.length(str) <= 8
+        assert Regex.match?(pattern, str)
       end
     end
   end

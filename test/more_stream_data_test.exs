@@ -171,6 +171,76 @@ defmodule MoreStreamDataTest do
     test "eventually draws Infinity when allow_infinity?: true" do
       assert Enum.any?(Enum.take(decimal(allow_infinity?: true), 200), &Decimal.inf?/1)
     end
+
+    test "raises on invalid decimal options or impossible precision bounds" do
+      assert_raise ArgumentError, fn -> decimal(min: Decimal.new("NaN")) end
+      assert_raise ArgumentError, fn -> decimal(max: Decimal.new("NaN")) end
+      assert_raise ArgumentError, fn -> decimal(min: 10) end
+      assert_raise ArgumentError, fn -> decimal(precision: 0) end
+
+      assert_raise ArgumentError, fn ->
+        decimal(min: Decimal.new("1.25"), max: Decimal.new("1.26"), precision: 2)
+      end
+
+      assert_raise ArgumentError, fn ->
+        decimal(min: Decimal.new("Infinity"), allow_infinity?: false)
+      end
+    end
+
+    test "handles infinity bounds without crashing" do
+      vals = decimal(min: Decimal.new("-Infinity"), max: Decimal.new("10")) |> Enum.take(20)
+      assert Enum.all?(vals, &Decimal.lte?(&1, Decimal.new("10")))
+
+      assert decimal(min: Decimal.new("Infinity"))
+             |> Enum.take(5)
+             |> Enum.all?(&Decimal.eq?(&1, Decimal.new("Infinity")))
+
+      assert decimal(max: Decimal.new("-Infinity"))
+             |> Enum.take(5)
+             |> Enum.all?(&Decimal.eq?(&1, Decimal.new("-Infinity")))
+    end
+
+    test "bounded [0, 1] covers fractional values with varied coefficients" do
+      coefs =
+        decimal(min: Decimal.new("0"), max: Decimal.new("1"))
+        |> Enum.take(100)
+        |> Enum.map(& &1.coef)
+        |> Enum.uniq()
+
+      assert Enum.any?(coefs, &(&1 not in [0, 1]))
+    end
+
+    property "bounded decimal with :precision never exceeds :max and respects precision" do
+      min = Decimal.new("0")
+      max = Decimal.new("1.26")
+
+      check all dec <- decimal(min: min, max: max, precision: 2) do
+        assert Decimal.gte?(dec, min)
+        assert Decimal.lte?(dec, max)
+        assert dec.coef <= 99
+      end
+    end
+
+    property "positive and negative bounded decimals with :precision stay within bounds" do
+      check all pos <- decimal(min: Decimal.new("1.15"), max: Decimal.new("1.26"), precision: 2),
+                neg <- decimal(min: Decimal.new("-10.5"), max: Decimal.new("-1.25"), precision: 2) do
+        assert Decimal.eq?(pos, Decimal.new("1.2"))
+        assert pos.coef <= 99
+        assert Decimal.gte?(neg, Decimal.new("-10.5"))
+        assert Decimal.lte?(neg, Decimal.new("-1.25"))
+        assert neg.coef <= 99
+      end
+    end
+
+    property "unbounded decimal with :precision enforces significant digit limit" do
+      gen =
+        decimal(precision: 2, allow_nan?: false, allow_infinity?: false)
+        |> StreamData.resize(500)
+
+      check all dec <- gen do
+        assert dec.coef <= 99
+      end
+    end
   end
 
   describe "more_integer/1" do
@@ -293,6 +363,31 @@ defmodule MoreStreamDataTest do
 
         refute DateTime.shift(now, max_duration)
                |> DateTime.before?(DateTime.shift(now, duration))
+      end
+    end
+
+    test "raises upfront when min duration exceeds max duration or options are invalid" do
+      assert_raise ArgumentError, fn ->
+        duration(min: [second: 10], max: [second: 5])
+      end
+
+      assert_raise ArgumentError, fn ->
+        duration(min: [month: 3], max: [month: 1])
+      end
+
+      assert_raise ArgumentError, fn ->
+        duration(min: :invalid)
+      end
+    end
+
+    property "handles combined second and microsecond bounds without crashing" do
+      min = Duration.new!(second: 1, microsecond: {500_000, 6})
+      max = Duration.new!(second: 2)
+
+      check all dur <- duration(min: min, max: max) do
+        now = DateTime.utc_now()
+        refute DateTime.shift(now, min) |> DateTime.after?(DateTime.shift(now, dur))
+        refute DateTime.shift(now, max) |> DateTime.before?(DateTime.shift(now, dur))
       end
     end
 

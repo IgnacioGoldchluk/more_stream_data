@@ -32,6 +32,85 @@ defmodule MoreStreamData do
 
   alias MoreStreamData.{Domain, RegexGen}
 
+  @parse_cidr fn cidr ->
+    [prefix, size] = String.split(cidr, "/")
+    {:ok, base_ip} = :inet.parse_address(to_charlist(prefix))
+    {size, ""} = Integer.parse(size)
+
+    {bits, fixed_part} =
+      case base_ip do
+        {a, b, c, d} ->
+          <<num::32>> = <<a::8, b::8, c::8, d::8>>
+          {32, num}
+
+        {a, b, c, d, e, f, g, h} ->
+          <<num::128>> = <<a::16, b::16, c::16, d::16, e::16, f::16, g::16, h::16>>
+          {128, num}
+      end
+
+    {fixed_part, (1 <<< (bits - size)) - 1}
+  end
+
+  # From https://www.iana.org/assignments/iana-ipv4-special-registry/
+  @ipv4_special_ranges Enum.map(
+                         [
+                           "0.0.0.0/8",
+                           "10.0.0.0/8",
+                           "100.64.0.0/10",
+                           "127.0.0.0/8",
+                           "169.254.0.0/16",
+                           "172.16.0.0/12",
+                           "192.0.0.0/24",
+                           "192.0.0.0/29",
+                           "192.0.0.8/32",
+                           "192.0.0.9/32",
+                           "192.0.0.10/32",
+                           "192.0.0.170/32",
+                           "192.0.0.171/32",
+                           "192.0.2.0/24",
+                           "192.31.196.0/24",
+                           "192.52.193.0/24",
+                           "192.88.99.0/24",
+                           "192.168.0.0/16",
+                           "192.175.48.0/24",
+                           "198.18.0.0/15",
+                           "198.51.100.0/24",
+                           "203.0.113.0/24",
+                           "240.0.0.0/4",
+                           "255.255.255.255/32"
+                         ],
+                         @parse_cidr
+                       )
+
+  # From https://www.iana.org/assignments/iana-ipv6-special-registry/iana-ipv6-special-registry.xhtml
+  @ipv6_special_ranges Enum.map(
+                         [
+                           "::1/128",
+                           "::/128",
+                           "::ffff:0:0/96",
+                           "64:ff9b::/96",
+                           "64:ff9b:1::/48",
+                           "100::/64",
+                           "2001::/23",
+                           "2001::/32",
+                           "2001:1::1/128",
+                           "2001:1::2/128",
+                           "2001:2::/48",
+                           "2001:3::/32",
+                           "2001:4:112::/48",
+                           "2001:10::/28",
+                           "2001:20::/28",
+                           "2001:db8::/32",
+                           "2002::/16",
+                           "2620:4f:8000::/48",
+                           "fc00::/7",
+                           "fe80::/10"
+                         ],
+                         @parse_cidr
+                       )
+
+  @ascii_printable Enum.filter(0..127, fn char -> String.printable?(<<char>>) end)
+
   @doc """
   Generates IPv4 and IPv6 addresses as a string
 
@@ -60,7 +139,7 @@ defmodule MoreStreamData do
       {v, nil} when v in [4, 6] ->
         StreamData.one_of([
           ip_from_version(v),
-          StreamData.member_of(special_ranges(v)) |> StreamData.bind(&ip_from_range/1)
+          special_range_gen(v)
         ])
 
       {nil, ip_range} when is_binary(ip_range) ->
@@ -73,8 +152,8 @@ defmodule MoreStreamData do
         StreamData.one_of([
           ip_from_version(4),
           ip_from_version(6),
-          StreamData.member_of(special_ranges(4)) |> StreamData.bind(&ip_from_range/1),
-          StreamData.member_of(special_ranges(6)) |> StreamData.bind(&ip_from_range/1)
+          special_range_gen(4),
+          special_range_gen(6)
         ])
 
       {v, ip_range} ->
@@ -102,116 +181,67 @@ defmodule MoreStreamData do
     version = version(ip)
     freedom = bits(version) - fixed_size
     fixed_part = to_number(ip, version)
-
-    reserved_bits = 2 ** freedom - 1
+    reserved_bits = (1 <<< freedom) - 1
 
     if (fixed_part &&& reserved_bits) != 0 do
       raise ArgumentError, "network contains bits set in mask: #{inspect(ip)}/#{fixed_size}"
     end
 
+    ip_range_stream(fixed_part, reserved_bits, version)
+  end
+
+  defp ip_range_stream(fixed_part, reserved_bits, version) do
     StreamData.integer(0..reserved_bits)
     |> StreamData.map(&(to_ip(fixed_part + &1, version) |> ip_to_string()))
   end
 
-  defp to_number(ip, version) do
-    shift_step = part_size(version)
-    parts = parts(version)
-
-    ip
-    |> Tuple.to_list()
-    |> Enum.with_index()
-    |> Enum.reduce(0, fn {val, idx}, acc -> acc + (val <<< (shift_step * (parts - 1 - idx))) end)
+  defp special_range_gen(4) do
+    @ipv4_special_ranges
+    |> Enum.map(fn {fixed, reserved} -> ip_range_stream(fixed, reserved, 4) end)
+    |> StreamData.one_of()
   end
 
-  defp to_ip(num, version) when is_number(num) do
-    part_size = part_size(version)
-    mask = 2 ** part_size - 1
+  defp special_range_gen(6) do
+    @ipv6_special_ranges
+    |> Enum.map(fn {fixed, reserved} -> ip_range_stream(fixed, reserved, 6) end)
+    |> StreamData.one_of()
+  end
 
-    {ip, 0} =
-      Enum.reduce(1..parts(version), {[], num}, fn _, {acc, leftover} ->
-        {[leftover &&& mask | acc], leftover >>> part_size}
-      end)
+  defp to_number({a, b, c, d}, 4) do
+    <<num::32>> = <<a::8, b::8, c::8, d::8>>
+    num
+  end
 
-    List.to_tuple(ip)
+  defp to_number({a, b, c, d, e, f, g, h}, 6) do
+    <<num::128>> = <<a::16, b::16, c::16, d::16, e::16, f::16, g::16, h::16>>
+    num
+  end
+
+  defp to_ip(num, 4) do
+    <<a::8, b::8, c::8, d::8>> = <<num::32>>
+    {a, b, c, d}
+  end
+
+  defp to_ip(num, 6) do
+    <<a::16, b::16, c::16, d::16, e::16, f::16, g::16, h::16>> = <<num::128>>
+    {a, b, c, d, e, f, g, h}
   end
 
   defp version(ip) when tuple_size(ip) == 4, do: 4
   defp version(ip) when tuple_size(ip) == 8, do: 6
 
-  defp parts(4), do: 4
-  defp parts(6), do: 8
-
-  defp part_size(4), do: 8
-  defp part_size(6), do: 16
-
   defp bits(4), do: 32
   defp bits(6), do: 128
 
   defp ip_from_version(4) do
-    StreamData.map(StreamData.integer(0..(2 ** 32 - 1)), &(to_ip(&1, 4) |> ip_to_string()))
+    StreamData.map(StreamData.integer(0..((1 <<< 32) - 1)), &(to_ip(&1, 4) |> ip_to_string()))
   end
 
   defp ip_from_version(6) do
-    StreamData.map(StreamData.integer(0..(2 ** 128 - 1)), &(to_ip(&1, 6) |> ip_to_string()))
+    StreamData.map(StreamData.integer(0..((1 <<< 128) - 1)), &(to_ip(&1, 6) |> ip_to_string()))
   end
 
   defp ip_to_string(ip) when is_tuple(ip), do: ip |> :inet.ntoa() |> to_string()
-
-  defp special_ranges(4) do
-    # From https://www.iana.org/assignments/iana-ipv4-special-registry/
-    [
-      "0.0.0.0/8",
-      "10.0.0.0/8",
-      "100.64.0.0/10",
-      "127.0.0.0/8",
-      "169.254.0.0/16",
-      "172.16.0.0/12",
-      "192.0.0.0/24",
-      "192.0.0.0/29",
-      "192.0.0.8/32",
-      "192.0.0.9/32",
-      "192.0.0.10/32",
-      "192.0.0.170/32",
-      "192.0.0.171/32",
-      "192.0.2.0/24",
-      "192.31.196.0/24",
-      "192.52.193.0/24",
-      "192.88.99.0/24",
-      "192.168.0.0/16",
-      "192.175.48.0/24",
-      "198.18.0.0/15",
-      "198.51.100.0/24",
-      "203.0.113.0/24",
-      "240.0.0.0/4",
-      "255.255.255.255/32"
-    ]
-  end
-
-  defp special_ranges(6) do
-    # From https://www.iana.org/assignments/iana-ipv6-special-registry/iana-ipv6-special-registry.xhtml
-    [
-      "::1/128",
-      "::/128",
-      "::ffff:0:0/96",
-      "64:ff9b::/96",
-      "64:ff9b:1::/48",
-      "100::/64",
-      "2001::/23",
-      "2001::/32",
-      "2001:1::1/128",
-      "2001:1::2/128",
-      "2001:2::/48",
-      "2001:3::/32",
-      "2001:4:112::/48",
-      "2001:10::/28",
-      "2001:20::/28",
-      "2001:db8::/32",
-      "2002::/16",
-      "2620:4f:8000::/48",
-      "fc00::/7",
-      "fe80::/10"
-    ]
-  end
 
   @doc """
   Generates `t:Time.t/0` structs based on the provided `opts`.
@@ -397,19 +427,85 @@ defmodule MoreStreamData do
   """
   @spec decimal(Keyword.t()) :: StreamData.t(Decimal.t())
   def decimal(opts \\ []) when is_list(opts) do
-    [{15, decimal_gen(opts)}] |> add_nan(opts) |> add_infinity(opts) |> StreamData.frequency()
+    validate_decimal_opts!(opts)
+
+    case {decimal_gen(opts), add_nan([], opts) ++ add_infinity([], opts)} do
+      {nil, []} ->
+        raise ArgumentError, "no decimal values can be generated with the given options"
+
+      {nil, specials} ->
+        StreamData.frequency(specials)
+
+      {gen, specials} ->
+        StreamData.frequency([{15, gen} | specials])
+    end
+  end
+
+  defp validate_decimal_opts!(opts) do
+    min = opts[:min]
+    max = opts[:max]
+    precision = opts[:precision]
+
+    validate_decimal_bound!(:min, min)
+    validate_decimal_bound!(:max, max)
+    validate_decimal_precision!(precision)
+    validate_optional_boolean!(:allow_nan?, opts[:allow_nan?])
+    validate_optional_boolean!(:allow_infinity?, opts[:allow_infinity?])
+
+    if is_decimal(min) and is_decimal(max) and Decimal.gt?(min, max) do
+      raise ArgumentError, "min > max: #{min} > #{max}"
+    end
+  end
+
+  defp validate_decimal_bound!(_key, nil), do: :ok
+
+  defp validate_decimal_bound!(key, val) when is_decimal(val) do
+    if Decimal.nan?(val) do
+      raise ArgumentError, ":#{key} cannot be NaN"
+    end
+
+    :ok
+  end
+
+  defp validate_decimal_bound!(key, val) do
+    raise ArgumentError, ":#{key} must be a Decimal, got: #{inspect(val)}"
+  end
+
+  defp validate_decimal_precision!(nil), do: :ok
+  defp validate_decimal_precision!(p) when is_integer(p) and p > 0, do: :ok
+
+  defp validate_decimal_precision!(p) do
+    raise ArgumentError, ":precision must be a positive integer, got: #{inspect(p)}"
+  end
+
+  defp validate_optional_boolean!(_key, nil), do: :ok
+  defp validate_optional_boolean!(_key, val) when is_boolean(val), do: :ok
+
+  defp validate_optional_boolean!(key, val) do
+    raise ArgumentError, ":#{key} must be a boolean or nil, got: #{inspect(val)}"
   end
 
   defp add_infinity(freqs, opts) do
-    case {opts[:allow_infinity?], opts[:min], opts[:max]} do
-      {true, _, _} -> [{1, inf()}, {1, neg_inf()} | freqs]
-      {false, _, _} -> freqs
-      {nil, nil, nil} -> [{1, inf()}, {1, neg_inf()} | freqs]
-      {nil, min, nil} when is_decimal(min) -> [{1, inf()} | freqs]
-      {nil, nil, max} when is_decimal(max) -> [{1, neg_inf()} | freqs]
-      {nil, min, max} when is_decimal(min) and is_decimal(max) -> freqs
+    case opts[:allow_infinity?] do
+      true ->
+        [{1, inf()}, {1, neg_inf()} | freqs]
+
+      false ->
+        freqs
+
+      nil ->
+        freqs = if(allows_pos_inf?(opts[:max]), do: [{1, inf()} | freqs], else: freqs)
+        if(allows_neg_inf?(opts[:min]), do: [{1, neg_inf()} | freqs], else: freqs)
     end
   end
+
+  defp allows_pos_inf?(nil), do: true
+  defp allows_pos_inf?(%Decimal{coef: :inf, sign: 1}), do: true
+  defp allows_pos_inf?(_), do: false
+
+  defp allows_neg_inf?(nil), do: true
+  defp allows_neg_inf?(%Decimal{coef: :inf, sign: -1}), do: true
+  defp allows_neg_inf?(_), do: false
 
   defp add_nan(freqs, opts) do
     case opts[:allow_nan?] do
@@ -424,47 +520,232 @@ defmodule MoreStreamData do
   defp neg_inf, do: StreamData.constant(Decimal.new("-Infinity"))
 
   defp decimal_gen(opts) do
-    ctx = %{
-      Decimal.Context.get()
-      | precision: Keyword.get(opts, :precision, Decimal.Context.get().precision)
-    }
+    precision = opts[:precision]
+    min = normalize_inf_bound(opts[:min], :min)
+    max = normalize_inf_bound(opts[:max], :max)
 
-    case {opts[:min], opts[:max]} do
+    case {min, max} do
+      {:only_pos_inf, _} ->
+        if opts[:allow_infinity?] == false, do: nil, else: inf()
+
+      {_, :only_neg_inf} ->
+        if opts[:allow_infinity?] == false, do: nil, else: neg_inf()
+
       {nil, nil} ->
-        StreamData.tuple(
-          {StreamData.member_of([1, -1]), StreamData.non_negative_integer(), StreamData.integer()}
-        )
-        |> StreamData.map(fn {sign, coef, exp} ->
-          Decimal.Context.with(ctx, fn -> Decimal.new(sign, coef, adjust_exp(exp)) end)
-        end)
+        unbounded_decimal_gen(precision)
 
-      {min, nil} when is_decimal(min) ->
-        StreamData.tuple({StreamData.non_negative_integer(), StreamData.integer()})
-        |> StreamData.map(fn {coef, exp} ->
-          Decimal.Context.with(ctx, fn ->
-            Decimal.add(min, Decimal.new(1, coef, adjust_exp(exp)))
-          end)
-        end)
+      {min, nil} ->
+        lower_bounded_decimal_gen(min, precision)
 
-      {nil, max} when is_decimal(max) ->
-        StreamData.tuple({StreamData.non_negative_integer(), StreamData.integer()})
-        |> StreamData.map(fn {coef, exp} ->
-          Decimal.Context.with(ctx, fn -> Decimal.sub(max, Decimal.new(1, coef, exp)) end)
-        end)
+      {nil, max} ->
+        upper_bounded_decimal_gen(max, precision)
 
-      {min, max} when is_decimal(min) and is_decimal(max) ->
-        if Decimal.gt?(min, max) do
-          raise ArgumentError, "min > max: #{min} > #{max}"
-        end
-
-        %Decimal{coef: max_coef, exp: max_exp} = Decimal.sub(max, min)
-
-        StreamData.tuple({StreamData.integer(0..max_coef), more_integer(max: max_exp)})
-        |> StreamData.map(fn {coef, exp} ->
-          Decimal.Context.with(ctx, fn -> Decimal.add(min, Decimal.new(1, coef, exp)) end)
-        end)
+      {min, max} ->
+        bounded_decimal_gen(min, max, precision)
     end
   end
+
+  defp normalize_inf_bound(%Decimal{coef: :inf, sign: -1}, :min), do: nil
+  defp normalize_inf_bound(%Decimal{coef: :inf, sign: 1}, :min), do: :only_pos_inf
+  defp normalize_inf_bound(%Decimal{coef: :inf, sign: 1}, :max), do: nil
+  defp normalize_inf_bound(%Decimal{coef: :inf, sign: -1}, :max), do: :only_neg_inf
+  defp normalize_inf_bound(bound, _side), do: bound
+
+  defp unbounded_decimal_gen(nil) do
+    StreamData.tuple(
+      {StreamData.member_of([1, -1]), StreamData.non_negative_integer(), StreamData.integer()}
+    )
+    |> StreamData.map(fn {sign, coef, exp} -> Decimal.new(sign, coef, adjust_exp(exp)) end)
+  end
+
+  defp unbounded_decimal_gen(precision) do
+    max_coef = pow10(precision) - 1
+
+    StreamData.tuple(
+      {StreamData.member_of([1, -1]), StreamData.integer(0..max_coef), StreamData.integer()}
+    )
+    |> StreamData.map(fn {sign, coef, exp} -> Decimal.new(sign, coef, adjust_exp(exp)) end)
+  end
+
+  defp lower_bounded_decimal_gen(min, precision) do
+    ctx = decimal_context(precision, :ceiling)
+
+    StreamData.tuple({StreamData.non_negative_integer(), StreamData.integer()})
+    |> StreamData.map(fn {coef, exp} ->
+      Decimal.Context.with(ctx, fn ->
+        Decimal.add(min, Decimal.new(1, coef, adjust_exp(exp)))
+      end)
+    end)
+  end
+
+  defp upper_bounded_decimal_gen(max, precision) do
+    ctx = decimal_context(precision, :floor)
+
+    StreamData.tuple({StreamData.non_negative_integer(), StreamData.integer()})
+    |> StreamData.map(fn {coef, exp} ->
+      Decimal.Context.with(ctx, fn ->
+        Decimal.sub(max, Decimal.new(1, coef, adjust_exp(exp)))
+      end)
+    end)
+  end
+
+  defp decimal_context(nil, rounding), do: %{Decimal.Context.get() | rounding: rounding}
+
+  defp decimal_context(precision, rounding) do
+    %{Decimal.Context.get() | precision: precision, rounding: rounding}
+  end
+
+  defp bounded_decimal_gen(min, max, nil) do
+    if Decimal.eq?(min, max) do
+      StreamData.constant(min)
+    else
+      top_exp = top_valid_exp(min, max)
+
+      StreamData.non_negative_integer()
+      |> StreamData.bind(fn shift ->
+        exp = top_exp - shift
+        lo = ceil_at_exp(min, exp)
+        hi = floor_at_exp(max, exp)
+
+        StreamData.integer(lo..hi)
+        |> StreamData.map(&decimal_from_scaled(&1, exp))
+      end)
+    end
+  end
+
+  defp bounded_decimal_gen(min, max, precision) do
+    max_coef = pow10(precision) - 1
+    exp_gen = valid_precision_exp_gen(min, max, precision, max_coef)
+
+    StreamData.bind(exp_gen, fn exp ->
+      lo = max(ceil_at_exp(min, exp), -max_coef)
+      hi = min(floor_at_exp(max, exp), max_coef)
+
+      StreamData.integer(lo..hi)
+      |> StreamData.map(&decimal_from_scaled(&1, exp))
+    end)
+  end
+
+  defp valid_precision_exp_gen(min, max, precision, max_coef) do
+    zero = Decimal.new(0)
+
+    cond do
+      Decimal.lte?(min, zero) and Decimal.gte?(max, zero) ->
+        top_exp = max(decimal_magnitude(min), decimal_magnitude(max))
+        StreamData.non_negative_integer() |> StreamData.map(&(top_exp - &1))
+
+      Decimal.gt?(min, zero) ->
+        min_exp = find_min_exp_positive(min, precision, max_coef)
+        max_exp = find_max_exp_bounded(min, max, min_exp)
+
+        if min_exp > max_exp do
+          raise ArgumentError, "no decimal with precision #{precision} exists in [#{min}, #{max}]"
+        end
+
+        StreamData.integer(min_exp..max_exp)
+
+      true ->
+        min_exp = find_min_exp_negative(max, precision, max_coef)
+        max_exp = find_max_exp_bounded(min, max, min_exp)
+
+        if min_exp > max_exp do
+          raise ArgumentError, "no decimal with precision #{precision} exists in [#{min}, #{max}]"
+        end
+
+        StreamData.integer(min_exp..max_exp)
+    end
+  end
+
+  defp top_valid_exp(min, max) do
+    diff = Decimal.sub(max, min)
+    mag = decimal_magnitude(diff)
+    if ceil_at_exp(min, mag) <= floor_at_exp(max, mag), do: mag, else: mag - 1
+  end
+
+  defp find_min_exp_positive(min, precision, max_coef) do
+    start = decimal_magnitude(min) - precision + 1
+    adjust_min_exp_positive(min, max_coef, start)
+  end
+
+  defp adjust_min_exp_positive(min, max_coef, exp) do
+    cond do
+      ceil_at_exp(min, exp) > max_coef -> adjust_min_exp_positive(min, max_coef, exp + 1)
+      ceil_at_exp(min, exp - 1) <= max_coef -> adjust_min_exp_positive(min, max_coef, exp - 1)
+      true -> exp
+    end
+  end
+
+  defp find_min_exp_negative(max, precision, max_coef) do
+    start = decimal_magnitude(max) - precision + 1
+    adjust_min_exp_negative(max, max_coef, start)
+  end
+
+  defp adjust_min_exp_negative(max, max_coef, exp) do
+    cond do
+      floor_at_exp(max, exp) < -max_coef -> adjust_min_exp_negative(max, max_coef, exp + 1)
+      floor_at_exp(max, exp - 1) >= -max_coef -> adjust_min_exp_negative(max, max_coef, exp - 1)
+      true -> exp
+    end
+  end
+
+  defp find_max_exp_bounded(min, max, min_exp) do
+    if ceil_at_exp(min, min_exp) > floor_at_exp(max, min_exp) do
+      min_exp - 1
+    else
+      upper =
+        if Decimal.eq?(min, max) do
+          min.exp
+        else
+          max(decimal_magnitude(min), decimal_magnitude(max))
+        end
+
+      step_down_valid_exp(min, max, max(min_exp, upper), min_exp)
+    end
+  end
+
+  defp step_down_valid_exp(min, max, exp, min_exp) when exp > min_exp do
+    if ceil_at_exp(min, exp) <= floor_at_exp(max, exp) do
+      exp
+    else
+      step_down_valid_exp(min, max, exp - 1, min_exp)
+    end
+  end
+
+  defp step_down_valid_exp(_min, _max, exp, _min_exp), do: exp
+
+  defp decimal_magnitude(%Decimal{coef: 0}), do: 0
+
+  defp decimal_magnitude(%Decimal{coef: coef, exp: exp}) do
+    exp + byte_size(Integer.to_string(coef)) - 1
+  end
+
+  defp ceil_at_exp(%Decimal{sign: sign, coef: coef, exp: d_exp}, exp) do
+    val = sign * coef
+    delta = d_exp - exp
+
+    if delta >= 0 do
+      val * pow10(delta)
+    else
+      -Integer.floor_div(-val, pow10(-delta))
+    end
+  end
+
+  defp floor_at_exp(%Decimal{sign: sign, coef: coef, exp: d_exp}, exp) do
+    val = sign * coef
+    delta = d_exp - exp
+
+    if delta >= 0 do
+      val * pow10(delta)
+    else
+      Integer.floor_div(val, pow10(-delta))
+    end
+  end
+
+  defp decimal_from_scaled(val, exp) when val < 0, do: Decimal.new(-1, -val, exp)
+  defp decimal_from_scaled(val, exp), do: Decimal.new(1, val, exp)
+
+  defp pow10(0), do: 1
+  defp pow10(n) when n > 0, do: Integer.pow(10, n)
 
   # Otherwise the generated numbers are too large for practical applications
   defp adjust_exp(exp) when exp <= 0, do: exp
@@ -488,10 +769,22 @@ defmodule MoreStreamData do
   @spec duration(Keyword.t()) :: StreamData.t(Duration.t())
   def duration(opts \\ []) when is_list(opts) do
     case {opts[:min], opts[:max]} do
-      {nil, nil} -> unbounded_duration()
-      {min, _} when is_list(min) -> duration(Keyword.update!(opts, :min, &Duration.new!/1))
-      {_, max} when is_list(max) -> duration(Keyword.update!(opts, :max, &Duration.new!/1))
-      {min, max} -> bounded_duration(normalize(min), normalize(max))
+      {nil, nil} ->
+        unbounded_duration()
+
+      {min, _} when is_list(min) ->
+        duration(Keyword.update!(opts, :min, &Duration.new!/1))
+
+      {_, max} when is_list(max) ->
+        duration(Keyword.update!(opts, :max, &Duration.new!/1))
+
+      {min, max}
+      when (is_nil(min) or is_struct(min, Duration)) and (is_nil(max) or is_struct(max, Duration)) ->
+        bounded_duration(normalize(min), normalize(max))
+
+      {min, max} ->
+        raise ArgumentError,
+              "invalid options for duration/1: min=#{inspect(min)}, max=#{inspect(max)}"
     end
   end
 
@@ -510,45 +803,71 @@ defmodule MoreStreamData do
   end
 
   defp bounded_duration(min, max) do
-    StreamData.tuple({bounded_us(min, max), bounded_second(min, max), bounded_month(min, max)})
-    |> StreamData.map(fn {us, second, month} ->
-      us |> Map.merge(second) |> Map.merge(month) |> Duration.new!()
+    validate_duration_bounds!(min, max)
+
+    StreamData.tuple({bounded_time(min, max), bounded_month(min, max)})
+    |> StreamData.map(fn {time_part, month_part} ->
+      Map.merge(time_part, month_part) |> Duration.new!()
     end)
   end
 
-  defp bounded_us(%{microsecond: {min_val, p1}}, %{microsecond: {max_val, p2}}) do
-    us([min: min_val, max: max_val], max(p1, p2))
+  defp validate_duration_bounds!(%{month: min_m} = min, %{month: max_m} = max) do
+    if min_m > max_m do
+      raise ArgumentError, "min duration months (#{min_m}) > max duration months (#{max_m})"
+    end
+
+    min_us = total_us(min)
+    max_us = total_us(max)
+
+    if not is_nil(min_us) and not is_nil(max_us) and min_us > max_us do
+      raise ArgumentError, "min duration time (#{min_us}us) > max duration time (#{max_us}us)"
+    end
   end
 
-  defp bounded_us(_, %{microsecond: {max_val, precision}}), do: us([max: max_val], precision)
-  defp bounded_us(%{microsecond: {min_val, precision}}, _), do: us([min: min_val], precision)
-  defp bounded_us(_, _), do: StreamData.constant(Map.new())
+  defp validate_duration_bounds!(_min, _max), do: :ok
 
-  defp us(kw, precision) do
-    StreamData.fixed_map(%{
-      microsecond: StreamData.tuple({more_integer(kw), StreamData.constant(precision)})
-    })
+  defp bounded_time(min, max) do
+    us_bounds =
+      [min: total_us(min), max: total_us(max)]
+      |> Enum.reject(fn {_k, v} -> is_nil(v) end)
+
+    if us_bounds == [] do
+      StreamData.constant(Map.new())
+    else
+      precision = max_precision(min, max)
+
+      StreamData.tuple({
+        more_integer(us_bounds),
+        StreamData.fixed_map(%{
+          week: StreamData.integer(),
+          day: StreamData.integer(),
+          hour: StreamData.integer(),
+          minute: StreamData.integer()
+        })
+      })
+      |> StreamData.map(fn {target_us, duration} ->
+        target_seconds = div(target_us, 1_000_000)
+        rem_us = rem(target_us, 1_000_000)
+        normalized = normalize(duration)
+
+        duration
+        |> Map.put(:second, target_seconds - normalized[:second])
+        |> Map.put(:microsecond, {rem_us, precision})
+      end)
+    end
   end
 
-  defp bounded_second(%{second: min}, %{second: max}), do: second(min: min, max: max)
-  defp bounded_second(_, %{second: max}), do: second(max: max)
-  defp bounded_second(%{second: min}, _), do: second(min: min)
-  defp bounded_second(_, _), do: StreamData.constant(Map.new())
+  defp total_us(nil), do: nil
 
-  defp second(kw) do
-    StreamData.fixed_map(%{
-      week: StreamData.integer(),
-      day: StreamData.integer(),
-      hour: StreamData.integer(),
-      minute: StreamData.integer()
-    })
-    |> StreamData.bind(fn duration ->
-      normalized = normalize(duration)
-      kw = Keyword.new(kw, fn {key, value} -> {key, value - normalized[:second]} end)
+  defp total_us(%{second: s, microsecond: {us, _prec}}), do: s * 1_000_000 + us
+  defp total_us(%{second: s}), do: s * 1_000_000
+  defp total_us(%{microsecond: {us, _prec}}), do: us
+  defp total_us(_), do: nil
 
-      StreamData.map(more_integer(kw), &Map.put(duration, :second, &1))
-    end)
-  end
+  defp max_precision(%{microsecond: {_, p1}}, %{microsecond: {_, p2}}), do: max(p1, p2)
+  defp max_precision(%{microsecond: {_, p}}, _), do: p
+  defp max_precision(_, %{microsecond: {_, p}}), do: p
+  defp max_precision(_, _), do: 0
 
   defp bounded_month(%{month: min}, %{month: max}), do: month(min: min, max: max)
   defp bounded_month(_, %{month: max}), do: month(max: max)
@@ -556,11 +875,9 @@ defmodule MoreStreamData do
   defp bounded_month(_, _), do: StreamData.constant(Map.new())
 
   defp month(kw) do
-    StreamData.bind(StreamData.fixed_map(%{year: StreamData.integer()}), fn duration ->
-      normalized = normalize(duration)
-      kw = Keyword.new(kw, fn {key, value} -> {key, value - normalized[:month]} end)
-
-      StreamData.map(more_integer(kw), &Map.put(duration, :month, &1))
+    StreamData.tuple({more_integer(kw), StreamData.integer()})
+    |> StreamData.map(fn {target_months, year} ->
+      %{year: year, month: target_months - year * 12}
     end)
   end
 
@@ -680,10 +997,11 @@ defmodule MoreStreamData do
     # Maximum number of subdomains is 126:
     # 1 character subdomain, 1 "." character = 252, leaving 3 characters for TLD + "."
     StreamData.bind(domain_gen, fn tld ->
-      remaining = max_length - String.length(tld) - 1
+      remaining = max_length - byte_size(tld) - 1
+      max_labels = min(126, div(max_length - byte_size(tld), 2))
       label_gen = Domain.label_gen(min(max_label_length, remaining))
 
-      StreamData.list_of(label_gen, min_length: 1, max_length: 126)
+      StreamData.list_of(label_gen, min_length: 1, max_length: max_labels)
       |> StreamData.map(fn [first | rest] ->
         take_labels(rest, max_length, first <> "." <> tld)
       end)
@@ -693,7 +1011,7 @@ defmodule MoreStreamData do
   defp take_labels(labels, max_length, tld) do
     Enum.reduce_while(labels, tld, fn label, acc ->
       new_acc = label <> "." <> acc
-      if(String.length(new_acc) > max_length, do: {:halt, acc}, else: {:cont, new_acc})
+      if(byte_size(new_acc) > max_length, do: {:halt, acc}, else: {:cont, new_acc})
     end)
   end
 
@@ -724,14 +1042,14 @@ defmodule MoreStreamData do
     port = StreamData.integer(1..65_535) |> StreamData.map(&":#{&1}")
 
     path =
-      ascii_printable()
+      @ascii_printable
       |> StreamData.string()
       |> StreamData.map(fn path -> URI.encode(path, &URI.char_unreserved?/1) end)
       |> StreamData.list_of()
       |> StreamData.map(&Enum.join(&1, "/"))
 
     fragment =
-      ascii_printable()
+      @ascii_printable
       |> StreamData.string()
       |> StreamData.map(fn fragment -> "##{URI.encode(fragment, &URI.char_unreserved?/1)}" end)
 
@@ -747,7 +1065,6 @@ defmodule MoreStreamData do
     end)
   end
 
-  defp ascii_printable, do: Enum.filter(0..255, fn char -> String.printable?(<<char>>) end)
   defp blank, do: StreamData.constant("")
 
   @doc """

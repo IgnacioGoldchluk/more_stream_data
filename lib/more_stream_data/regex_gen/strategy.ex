@@ -45,62 +45,97 @@ defmodule MoreStreamData.RegexGen.Strategy do
     tokens = Tokenizer.tokenize(pattern)
     {non_tokens, tokens} = split_tokens(tokens)
 
-    tokens
-    |> AST.parse()
-    |> from_ast(options)
+    ast = AST.parse(tokens)
+    max_length = opts[:max_length]
+    validate_max_length!(ast, max_length)
+
+    ast
+    |> from_ast(options, max_length)
     |> StreamData.map(&to_string_and_metadata(&1, options))
     |> apply_caseless(options)
     |> apply_anchors(options)
     |> filter_if_zero_width_assertions(non_tokens, regex)
-    |> filter_length(opts[:max_length])
+    |> filter_length(max_length)
   end
 
   def from_regex(regex, opts) when is_binary(regex), do: from_regex(Regex.compile!(regex), opts)
+
+  defp validate_max_length!(_ast, nil), do: :ok
+
+  defp validate_max_length!(ast, max_length) do
+    min_len = min_length(ast)
+
+    if min_len > max_length do
+      raise ArgumentError,
+            "max_length=#{max_length} but regex requires at least #{min_len} characters"
+    end
+
+    :ok
+  end
 
   defp parse_opts(regex, opts) do
     default = [character_set: :all]
     default |> Keyword.merge(opts) |> Keyword.put(:regex_opts, Regex.opts(regex))
   end
 
-  defp from_ast(:empty, _), do: StreamData.constant([])
-  defp from_ast({:literal, value}, _opts), do: StreamData.constant(value)
+  defp from_ast(:empty, _opts, _budget), do: StreamData.constant([])
+  defp from_ast({:literal, value}, _opts, _budget), do: StreamData.constant(value)
 
-  defp from_ast({:union, {pat1, pat2}}, opts),
-    do: StreamData.one_of([from_ast(pat1, opts), from_ast(pat2, opts)])
+  defp from_ast({:union, branches}, opts, nil) do
+    branches |> Enum.map(&from_ast(&1, opts, nil)) |> StreamData.one_of()
+  end
 
-  defp from_ast({:concat, {left, right}}, opts) do
-    StreamData.tuple({from_ast(left, opts), from_ast(right, opts)})
-    |> StreamData.map(fn {l, r} -> to_list(l) ++ to_list(r) end)
+  defp from_ast({:union, branches}, opts, budget) do
+    branches
+    |> Enum.filter(&(min_length(&1) <= budget))
+    |> Enum.map(&from_ast(&1, opts, budget))
+    |> StreamData.one_of()
+  end
+
+  defp from_ast({:concat, parts}, opts, nil) do
+    parts |> Enum.map(&from_ast(&1, opts, nil)) |> StreamData.fixed_list()
+  end
+
+  defp from_ast({:concat, parts}, opts, budget) do
+    case fixed_length({:concat, parts}) do
+      {:fixed, _} ->
+        parts |> Enum.map(&from_ast(&1, opts, nil)) |> StreamData.fixed_list()
+
+      :variable ->
+        parts
+        |> pair_with_suffix_mins()
+        |> concat_with_budget(opts, budget, [])
+    end
   end
 
   # We still have to pass the modifiers to know what values to generate.
   # '/u' -> use :printable from StreamData instead of ascii
-  defp from_ast({:meta_sequence, :word}, _), do: StreamData.member_of(@word)
-  defp from_ast({:meta_sequence, :digit}, _), do: StreamData.integer(?0..?9)
-  defp from_ast({:meta_sequence, :blank}, _), do: StreamData.member_of(@blanks)
-  defp from_ast({:meta_sequence, :space}, _), do: StreamData.member_of(spaces())
-  defp from_ast({:meta_sequence, :non_word}, _), do: StreamData.member_of(@non_word)
-  defp from_ast({:meta_sequence, :vertical_space}, _), do: StreamData.member_of(verticals())
+  defp from_ast({:meta_sequence, :word}, _, _), do: StreamData.member_of(@word)
+  defp from_ast({:meta_sequence, :digit}, _, _), do: StreamData.integer(?0..?9)
+  defp from_ast({:meta_sequence, :blank}, _, _), do: StreamData.member_of(@blanks)
+  defp from_ast({:meta_sequence, :space}, _, _), do: StreamData.member_of(spaces())
+  defp from_ast({:meta_sequence, :non_word}, _, _), do: StreamData.member_of(@non_word)
+  defp from_ast({:meta_sequence, :vertical_space}, _, _), do: StreamData.member_of(verticals())
 
-  defp from_ast({:meta_sequence, :non_vertical_space}, opts) do
+  defp from_ast({:meta_sequence, :non_vertical_space}, opts, _) do
     ascii_codepoint(opts[:character_set])
     |> StreamData.filter(&(&1 not in verticals()))
   end
 
-  defp from_ast({:meta_sequence, :non_digit}, opts) do
+  defp from_ast({:meta_sequence, :non_digit}, opts, _) do
     ascii_codepoint(opts[:character_set])
     |> StreamData.filter(&(&1 not in digit()))
   end
 
-  defp from_ast({:meta_sequence, :non_blank}, opts) do
+  defp from_ast({:meta_sequence, :non_blank}, opts, _) do
     ascii_codepoint(opts[:character_set]) |> StreamData.filter(&(&1 not in @blanks))
   end
 
-  defp from_ast({:meta_sequence, :non_space}, opts) do
+  defp from_ast({:meta_sequence, :non_space}, opts, _) do
     ascii_codepoint(opts[:character_set]) |> StreamData.filter(&(&1 not in spaces()))
   end
 
-  defp from_ast(:any_character, opts) do
+  defp from_ast(:any_character, opts, _) do
     if :dotall in opts[:regex_opts] do
       ascii_codepoint(opts[:character_set])
     else
@@ -109,13 +144,13 @@ defmodule MoreStreamData.RegexGen.Strategy do
     end
   end
 
-  defp from_ast({:range, {low, high}}, _), do: StreamData.integer(low..high)
+  defp from_ast({:range, {low, high}}, _, _), do: StreamData.integer(low..high)
 
-  defp from_ast({:character_class, :positive, set}, opts) do
-    set |> Enum.map(&from_ast(&1, opts)) |> StreamData.one_of()
+  defp from_ast({:character_class, :positive, set}, opts, _) do
+    set |> Enum.map(&from_ast(&1, opts, nil)) |> StreamData.one_of()
   end
 
-  defp from_ast({:character_class, :negative, set}, opts) do
+  defp from_ast({:character_class, :negative, set}, opts, _) do
     base = all_values(opts[:character_set])
     excluded = all_values(set, base)
 
@@ -131,36 +166,139 @@ defmodule MoreStreamData.RegexGen.Strategy do
     StreamData.member_of(allowed)
   end
 
-  defp from_ast({:quantifier, quantifier, _greedy_lazy, expression}, opts) do
-    StreamData.list_of(from_ast(expression, opts), list_opts(quantifier, opts[:max_length]))
+  defp from_ast({:quantifier, quantifier, _greedy_lazy, expression}, opts, nil) do
+    StreamData.list_of(from_ast(expression, opts, nil), list_opts(quantifier))
+  end
+
+  defp from_ast({:quantifier, quantifier, _greedy_lazy, expression}, opts, budget) do
+    {q_min, q_max} = quantifier_bounds(quantifier)
+    expr_min = min_length(expression)
+    max_by_budget = if(expr_min > 0, do: div(budget, expr_min), else: budget)
+    effective_max = if(is_nil(q_max), do: max_by_budget, else: min(q_max, max_by_budget))
+
+    case fixed_length(expression) do
+      {:fixed, _} ->
+        StreamData.list_of(
+          from_ast(expression, opts, nil),
+          min_length: q_min,
+          max_length: effective_max
+        )
+
+      :variable ->
+        StreamData.integer(q_min..effective_max)
+        |> StreamData.bind(fn reps ->
+          repeat_with_budget(expression, reps, expr_min, opts, budget, [])
+        end)
+    end
   end
 
   # Workaround for line/string delimiters
-  defp from_ast(delimiter, _)
+  defp from_ast(delimiter, _, _)
        when delimiter in [:line_start, :line_end, :string_start, :string_end] do
     StreamData.constant(delimiter)
   end
 
-  defp list_opts(:star, nil), do: []
-  defp list_opts(:plus, nil), do: [min_length: 1]
-  defp list_opts(:question, _), do: [max_length: 1]
-  defp list_opts({m, m}, _), do: [length: m]
+  defp list_opts(:star), do: []
+  defp list_opts(:plus), do: [min_length: 1]
+  defp list_opts(:question), do: [max_length: 1]
+  defp list_opts({m, m}), do: [length: m]
 
-  defp list_opts({m, n}, nil) do
+  defp list_opts({m, n}) do
     Keyword.reject([min_length: m, max_length: n], fn {_k, v} -> is_nil(v) end)
   end
 
-  defp list_opts(:star, max_length), do: [max_length: max_length]
-  defp list_opts(:plus, max_length), do: [min_length: 1, max_length: max_length]
+  defp quantifier_bounds(:star), do: {0, nil}
+  defp quantifier_bounds(:plus), do: {1, nil}
+  defp quantifier_bounds(:question), do: {0, 1}
+  defp quantifier_bounds({m, n}), do: {m, n}
 
-  defp list_opts({m, n}, max_length) do
-    if max_length < m do
-      raise ArgumentError, "max_length=#{max_length} but regex requires at least #{m} characters"
+  defp pair_with_suffix_mins(parts) do
+    {paired, _total} =
+      parts
+      |> Enum.reverse()
+      |> Enum.map_reduce(0, fn part, acc ->
+        {{part, acc}, acc + min_length(part)}
+      end)
+
+    Enum.reverse(paired)
+  end
+
+  defp concat_with_budget([], _opts, _budget, acc) do
+    StreamData.constant(Enum.reverse(acc))
+  end
+
+  defp concat_with_budget([{part, rest_min} | tail], opts, budget, acc) do
+    part_budget = max(0, budget - rest_min)
+
+    StreamData.bind(from_ast(part, opts, part_budget), fn val ->
+      used = generated_length(val)
+      concat_with_budget(tail, opts, max(0, budget - used), [val | acc])
+    end)
+  end
+
+  defp repeat_with_budget(_expr, 0, _expr_min, _opts, _budget, acc) do
+    StreamData.constant(Enum.reverse(acc))
+  end
+
+  defp repeat_with_budget(expr, reps, expr_min, opts, budget, acc) do
+    item_budget = max(0, budget - (reps - 1) * expr_min)
+
+    StreamData.bind(from_ast(expr, opts, item_budget), fn val ->
+      used = generated_length(val)
+      repeat_with_budget(expr, reps - 1, expr_min, opts, max(0, budget - used), [val | acc])
+    end)
+  end
+
+  defp min_length(:empty), do: 0
+  defp min_length(d) when d in [:line_start, :line_end, :string_start, :string_end], do: 0
+  defp min_length({:literal, chars}) when is_list(chars), do: length(chars)
+  defp min_length({:literal, _char}), do: 1
+  defp min_length(:any_character), do: 1
+  defp min_length({:meta_sequence, _}), do: 1
+  defp min_length({:character_class, _, _}), do: 1
+  defp min_length({:range, _}), do: 1
+  defp min_length({:concat, parts}), do: Enum.reduce(parts, 0, &(min_length(&1) + &2))
+  defp min_length({:union, branches}), do: branches |> Enum.map(&min_length/1) |> Enum.min()
+  defp min_length({:quantifier, :star, _, _}), do: 0
+  defp min_length({:quantifier, :question, _, _}), do: 0
+  defp min_length({:quantifier, :plus, _, expr}), do: min_length(expr)
+  defp min_length({:quantifier, {m, _n}, _, expr}), do: m * min_length(expr)
+
+  defp fixed_length(:empty), do: {:fixed, 0}
+
+  defp fixed_length(d) when d in [:line_start, :line_end, :string_start, :string_end],
+    do: {:fixed, 0}
+
+  defp fixed_length({:literal, chars}) when is_list(chars), do: {:fixed, length(chars)}
+  defp fixed_length({:literal, _char}), do: {:fixed, 1}
+  defp fixed_length(:any_character), do: {:fixed, 1}
+  defp fixed_length({:meta_sequence, _}), do: {:fixed, 1}
+  defp fixed_length({:character_class, _, _}), do: {:fixed, 1}
+  defp fixed_length({:range, _}), do: {:fixed, 1}
+
+  defp fixed_length({:concat, parts}) do
+    Enum.reduce_while(parts, {:fixed, 0}, fn part, {:fixed, acc} ->
+      case fixed_length(part) do
+        {:fixed, n} -> {:cont, {:fixed, acc + n}}
+        :variable -> {:halt, :variable}
+      end
+    end)
+  end
+
+  defp fixed_length({:quantifier, {m, m}, _, expr}) do
+    case fixed_length(expr) do
+      {:fixed, n} -> {:fixed, m * n}
+      :variable -> :variable
     end
-
-    n = if(is_nil(n), do: max_length, else: min(max_length, n))
-    Keyword.reject([min_length: m, max_length: n], fn {_k, v} -> is_nil(v) end)
   end
+
+  defp fixed_length(_), do: :variable
+
+  defp generated_length(val) when is_integer(val), do: 1
+  defp generated_length(val) when is_atom(val), do: 0
+
+  defp generated_length(list) when is_list(list),
+    do: Enum.reduce(list, 0, &(generated_length(&1) + &2))
 
   defp newlines, do: MapSet.new([?\n, ?\r])
   defp spaces, do: MapSet.new(@whitespace)
@@ -244,8 +382,8 @@ defmodule MoreStreamData.RegexGen.Strategy do
             StreamData.tuple({to_prepend, to_append})
             |> StreamData.map(fn {prefix, suffix} ->
               Enum.join([
-                # Keep at most chars_to_prepend from the end
-                prefix |> String.slice(-chars_to_prepend, chars_to_prepend),
+                # Keep at most chars_to_prepend from the end without dropping short prefixes
+                slice_prefix(prefix, chars_to_prepend),
                 string,
                 # Keep at most chars_to_append from the beginning
                 # This is because we have to respect line breaks, so the newlines
@@ -257,6 +395,11 @@ defmodule MoreStreamData.RegexGen.Strategy do
         end
       end)
     end
+  end
+
+  defp slice_prefix(prefix, chars_to_prepend) do
+    take = min(chars_to_prepend, String.length(prefix))
+    if(take == 0, do: "", else: String.slice(prefix, -take, take))
   end
 
   # Prepend cases
@@ -384,18 +527,14 @@ defmodule MoreStreamData.RegexGen.Strategy do
   defp to_list(c) when is_list(c), do: c
   defp to_list(c) when is_integer(c) or is_atom(c), do: [c]
 
-  defp to_string_and_metadata(delimiters_and_codepoints, options)
-       when is_list(delimiters_and_codepoints) do
+  defp to_string_and_metadata(output, options) do
+    flat = output |> to_list() |> List.flatten()
     # Extract all delimiters from the beginning and end of string
-    {starts, no_start} = Enum.split_while(delimiters_and_codepoints, &(&1 in Tokens.delimiters()))
-    {ends, no_end} = Enum.reverse(no_start) |> Enum.split_with(&(&1 in Tokens.delimiters()))
+    {starts, no_start} = Enum.split_while(flat, &(&1 in Tokens.delimiters()))
+    {ends, no_end} = no_start |> Enum.reverse() |> Enum.split_while(&(&1 in Tokens.delimiters()))
     codepoints = Enum.reverse(no_end)
 
     {to_string(codepoints), Metadata.new(starts ++ ends, options[:regex_opts])}
-  end
-
-  defp to_string_and_metadata(single_char, options) when is_integer(single_char) do
-    to_string_and_metadata([single_char], options)
   end
 
   defp split_tokens(tokens) when is_list(tokens) do

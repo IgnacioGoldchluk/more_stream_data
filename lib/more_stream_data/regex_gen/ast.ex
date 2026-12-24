@@ -7,8 +7,8 @@ defmodule MoreStreamData.RegexGen.AST do
   @type ast ::
           {:literal, list(non_neg_integer())}
           | Tokenizer.character_class()
-          | {:concat, {ast(), ast()}}
-          | {:union, {ast(), ast()}}
+          | {:concat, [ast()]}
+          | {:union, [ast()]}
           | :empty
           | :any_character
           | :line_start
@@ -26,7 +26,7 @@ defmodule MoreStreamData.RegexGen.AST do
   @spec parse([Tokenizer.token()]) :: ast()
   def parse(tokens) do
     case tokens |> build_queue_and_stack() |> reduce_all() do
-      [result] -> collapse_literals(result)
+      [result] -> normalize(result)
       [] -> :empty
     end
   end
@@ -88,33 +88,64 @@ defmodule MoreStreamData.RegexGen.AST do
     Enum.reduce(operator_stack, output_queue, &apply_operator/2)
   end
 
-  defp collapse_literals({:concat, {left, right}}) do
-    merge_concat(collapse_literals(left), collapse_literals(right))
+  defp normalize({:concat, _} = node) do
+    parts =
+      node
+      |> flatten_concat([])
+      |> Enum.map(&normalize/1)
+      |> Enum.reject(&(&1 == :empty))
+      |> collapse_adjacent_literals()
+
+    case parts do
+      [] -> :empty
+      [single] -> single
+      many -> {:concat, many}
+    end
   end
 
-  defp collapse_literals({:literal, value}), do: {:literal, to_list(value)}
+  defp normalize({:union, _} = node) do
+    branches =
+      node
+      |> flatten_union([])
+      |> Enum.map(&normalize/1)
 
-  defp collapse_literals({:union, {left, right}}) do
-    {:union, {collapse_literals(left), collapse_literals(right)}}
+    case branches do
+      [single] -> single
+      many -> {:union, many}
+    end
   end
 
-  defp collapse_literals({:quantifier, val, type, subpattern}) do
-    {:quantifier, val, type, collapse_literals(subpattern)}
+  defp normalize({:literal, value}), do: {:literal, to_list(value)}
+
+  defp normalize({:quantifier, val, type, subpattern}) do
+    {:quantifier, val, type, normalize(subpattern)}
   end
 
-  defp collapse_literals(other), do: other
+  defp normalize(other), do: other
 
-  defp merge_concat({:literal, l}, {:literal, r}), do: {:literal, to_list(l) ++ to_list(r)}
-
-  defp merge_concat({:literal, l}, {:concat, {{:literal, r1}, r2}}) do
-    merge_concat({:literal, to_list(l) ++ to_list(r1)}, r2)
+  defp flatten_concat({:concat, {left, right}}, acc) do
+    flatten_concat(left, flatten_concat(right, acc))
   end
 
-  defp merge_concat({:concat, {l1, {:literal, l2}}}, {:literal, r}) do
-    merge_concat(l1, {:literal, to_list(l2) ++ to_list(r)})
+  defp flatten_concat(node, acc), do: [node | acc]
+
+  defp flatten_union({:union, {left, right}}, acc) do
+    flatten_union(left, flatten_union(right, acc))
   end
 
-  defp merge_concat(l, r), do: {:concat, {l, r}}
+  defp flatten_union(node, acc), do: [node | acc]
+
+  defp collapse_adjacent_literals(parts), do: collapse_adjacent_literals(parts, [])
+
+  defp collapse_adjacent_literals([], acc), do: Enum.reverse(acc)
+
+  defp collapse_adjacent_literals([{:literal, r} | rest], [{:literal, l} | acc_tail]) do
+    collapse_adjacent_literals(rest, [{:literal, l ++ r} | acc_tail])
+  end
+
+  defp collapse_adjacent_literals([head | rest], acc) do
+    collapse_adjacent_literals(rest, [head | acc])
+  end
 
   defp operand?({:literal, _}), do: true
   defp operand?(:empty), do: true
