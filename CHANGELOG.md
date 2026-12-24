@@ -1,5 +1,39 @@
 ## Unreleased
 
+### Fixes
+- `duration/1`:
+    - Fix keyword list `:max` option crashing due to updating `:min` instead of `:max`
+    - Include `:week` and microsecond precision `0..6` in unbounded `duration/0` and clarify bound documentation
+- `ip_address/1`:
+    - Validate CIDR prefix length bounds (`0..32` for IPv4, `0..128` for IPv6) and reject invalid option types with `ArgumentError`
+- `datetime/1`:
+    - Validate `:min <= :max` (including sub-second bounds) and generate bounded ranges with microsecond precision
+    - Make unbounded `datetime/0` deterministic by anchoring to a fixed epoch (`~U[2000-01-01 00:00:00Z]`) instead of `DateTime.utc_now/0`
+- `more_float/1`:
+    - Validate upfront when `:exclude_min?` / `:exclude_max?` produce an empty range or invalid options
+- `domain/1`:
+    - Always generate at least one subdomain label (preventing bare TLDs without a dot)
+- `email/1`:
+    - Enforce `:max_length` when custom `:domains` are provided and clamp generated domain `:max_length` to avoid crashing when `:max_length >= 258`
+- `sample/2`:
+    - Validate non-negative `:min_length` / `:max_length` and ensure `:min_length <= length(enum)`
+- `from_regex/2`:
+    - Fix `\h` / `\H` to include horizontal tab (`\t`)
+    - Fix negative character classes `[^...]` for `\v`/`\V`, `:character_set`, `:caseless` (`/i`), and empty complements
+    - Fix trailing and union-adjacent negative lookarounds (`a(?!b)`, `(a(?!b)|c)`) crashing AST parsing, and run zero-width assertion filtering after anchor expansion
+    - Fix `{m,n}` repetition parsing for unanchored braces (`a{foo}b{3}`), `{}` / `{,}`, and possessive quantifiers (`*+`, `++`, `?+`, `{m,n}+`)
+    - Fix empty unions (`|a`, `a|`, `a||b`, `(|)`, `^a|$`) and empty groups (`a()b`)
+    - Fix `\cX` control character escapes and 0–2 digit `\x` hex escapes
+    - Fix `/x` extended mode stripping `#`, `\n`, escaped whitespace, `\]`, `\\#`, and inline comments containing `[` or `#`
+    - Fix atomic groups `(?>...)` with nested groups or escaped pipes and lookarounds containing character classes
+    - Fix `AST.merge_concat/2` tuple pattern so literals collapse after anchors and meta sequences
+    - Support Python-style named groups `(?P<name>...)` and raise `UnsupportedToken` cleanly for inline modifiers, PCRE verbs, `\B`, and non-ASCII invalid ranges/escapes
+    - Emit a warning when the unsupported `/u` modifier is used
+
+### Internal
+- Replace `StreamData.bind/2` + `StreamData.constant/1` with `StreamData.map/2` in `duration/1`, `domain/1`, `email/1`, and `MoreStreamData.Utils.recase/1`
+- Fix broken typespecs, documentation links/examples, and test assertions
+
 ### 0.8.1 [2026-05-12]
 - `from_regex/2`:
     - Add `:max_length` hint option

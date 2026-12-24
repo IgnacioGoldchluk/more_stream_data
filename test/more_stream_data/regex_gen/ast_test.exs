@@ -63,6 +63,26 @@ defmodule MoreStreamData.RegexGen.ASTTest do
 
       matches_ast(pattern, expected)
     end
+
+    test "collapses literals after anchors and meta sequences" do
+      assert matches_ast(~r/^abcdefg/, {:concat, {:line_start, {:literal, ~c"abcdefg"}}})
+
+      assert matches_ast(
+               ~r/\dabcdefg/,
+               {:concat, {{:meta_sequence, :digit}, {:literal, ~c"abcdefg"}}}
+             )
+    end
+
+    test "parses empty unions and empty groups" do
+      assert matches_ast(~r/|a/, {:union, {:empty, {:literal, ~c"a"}}})
+      assert matches_ast(~r/a|/, {:union, {{:literal, ~c"a"}, :empty}})
+      assert matches_ast(~r/(|)/, {:union, {:empty, :empty}})
+
+      assert matches_ast(
+               ~r/a()b/,
+               {:concat, {{:concat, {{:literal, ~c"a"}, :empty}}, {:literal, ~c"b"}}}
+             )
+    end
   end
 
   defp matches_ast(pattern, expected) do

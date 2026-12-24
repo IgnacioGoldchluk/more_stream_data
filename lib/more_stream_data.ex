@@ -40,7 +40,7 @@ defmodule MoreStreamData do
     - `:version` - (`4 | 6`) generates IP addresses only of this version. Defaults to
     generating both IPv4 and IPv6.
     - `:network` - (`t:String.t/0`) A string representing an IPv4 network or an IPv6 network, such
-    as `"123.111.0.0/16"` or `"1234:3210::/16`. If specified, only IPs in the given
+    as `"123.111.0.0/16"` or `"1234:3210::/16"`. If specified, only IPs in the given
     range are generated.
 
     In case both `:version` and `:network` are specified, the version must match the network.
@@ -52,7 +52,7 @@ defmodule MoreStreamData do
   ## Shrinking
 
     Shrinks towards lower IP addresses. For example
-    `ip_address(network: "255.255.255.0/8")` shrinks towards `"255.255.255.0"`
+    `ip_address(network: "255.255.255.0/24")` shrinks towards `"255.255.255.0"`
   """
   @spec ip_address(Keyword.t()) :: StreamData.t(String.t())
   def ip_address(opts \\ []) when is_list(opts) do
@@ -76,13 +76,18 @@ defmodule MoreStreamData do
           StreamData.member_of(special_ranges(4)) |> StreamData.bind(&ip_from_range/1),
           StreamData.member_of(special_ranges(6)) |> StreamData.bind(&ip_from_range/1)
         ])
+
+      {v, ip_range} ->
+        raise ArgumentError,
+              "invalid options for ip_address/1: version=#{inspect(v)}, network=#{inspect(ip_range)}"
     end
   end
 
   defp ip_from_range(ip_range, version \\ nil) do
     with [prefix, size] <- String.split(ip_range, "/"),
          {:ok, base_ip} <- :inet.parse_address(to_charlist(prefix)),
-         {size, ""} <- Integer.parse(size) do
+         {size, ""} <- Integer.parse(size),
+         true <- size in 0..bits(version(base_ip)) do
       if not is_nil(version) and version != version(base_ip) do
         raise ArgumentError, "IP version and network don't match: #{version} vs #{ip_range}"
       end
@@ -287,22 +292,88 @@ defmodule MoreStreamData do
   @spec more_float(Keyword.t()) :: StreamData.t(float())
   def more_float(opts \\ []) when is_list(opts) do
     opts = Keyword.merge([exclude_min?: false, exclude_max?: false], opts)
-    opts |> StreamData.float() |> maybe_exclude_min(opts) |> maybe_exclude_max(opts)
+    validate_float_opts!(opts)
+
+    opts
+    |> Keyword.drop([:exclude_min?, :exclude_max?])
+    |> StreamData.float()
+    |> maybe_exclude_min(opts)
+    |> maybe_exclude_max(opts)
+  end
+
+  defp validate_float_opts!(opts) do
+    exclude_min? = opts[:exclude_min?]
+    exclude_max? = opts[:exclude_max?]
+    min = opts[:min]
+    max = opts[:max]
+
+    validate_exclude_opt!(:exclude_min?, exclude_min?, :min, min)
+    validate_exclude_opt!(:exclude_max?, exclude_max?, :max, max)
+    validate_float_bounds!(min, max, exclude_min?, exclude_max?)
+  end
+
+  defp validate_exclude_opt!(flag, value, _bound_key, _bound) when not is_boolean(value) do
+    raise ArgumentError, "#{flag} must be a boolean, got: #{inspect(value)}"
+  end
+
+  defp validate_exclude_opt!(flag, true, bound_key, bound) when not is_number(bound) do
+    raise ArgumentError, "#{flag} set to true without :#{bound_key} specified"
+  end
+
+  defp validate_exclude_opt!(_flag, _value, _bound_key, _bound), do: :ok
+
+  defp validate_float_bounds!(min, max, exclude_min?, exclude_max?)
+       when is_number(min) and is_number(max) do
+    cond do
+      min > max ->
+        raise ArgumentError, "invalid float range: min #{min} > max #{max}"
+
+      min == max and (exclude_min? or exclude_max?) ->
+        raise ArgumentError,
+              "empty float range: min #{min} and max #{max} cannot exclude boundary"
+
+      exclude_min? and exclude_max? and next_float_up(min * 1.0) >= max * 1.0 ->
+        raise ArgumentError, "no float exists strictly between #{min} and #{max}"
+
+      true ->
+        :ok
+    end
+  end
+
+  defp validate_float_bounds!(_min, _max, _exclude_min?, _exclude_max?), do: :ok
+
+  defp next_float_up(f) when f == 0.0 do
+    <<next::64-float>> = <<0::1, 0::11, 1::52>>
+    next
+  end
+
+  defp next_float_up(f) when f > 0.0 do
+    <<bits::64-unsigned>> = <<f::64-float>>
+    <<next::64-float>> = <<bits + 1::64-unsigned>>
+    next
+  end
+
+  defp next_float_up(f) when f < 0.0 do
+    <<bits::64-unsigned>> = <<f::64-float>>
+    <<next::64-float>> = <<bits - 1::64-unsigned>>
+    next
   end
 
   defp maybe_exclude_min(strategy, opts) do
-    case {opts[:exclude_min?], opts[:min]} do
-      {false, _} -> strategy
-      {true, min} when is_number(min) -> StreamData.filter(strategy, &(&1 != min))
-      {true, nil} -> raise ArgumentError, "exclude_min? set to true without :min specified"
+    if opts[:exclude_min?] do
+      min = opts[:min]
+      StreamData.filter(strategy, &(&1 != min))
+    else
+      strategy
     end
   end
 
   defp maybe_exclude_max(strategy, opts) do
-    case {opts[:exclude_max?], opts[:max]} do
-      {false, _} -> strategy
-      {true, max} when is_number(max) -> StreamData.filter(strategy, &(&1 != max))
-      {true, nil} -> raise ArgumentError, "exclude_max? set to true without :max specified"
+    if opts[:exclude_max?] do
+      max = opts[:max]
+      StreamData.filter(strategy, &(&1 != max))
+    else
+      strategy
     end
   end
 
@@ -315,7 +386,7 @@ defmodule MoreStreamData do
     - `:max` - (`t:Decimal.t/0`) the maximum value to generate (inclusive)
     - `:precision` - (`t:pos_integer/0`) maximum number of decimal places
     - `:allow_nan?` - (`boolean() | nil`) whether to allow `"NaN"`. If `nil`, then
-    `"NaN"` is allowed unless both `:min` and `:max` are specified.
+    `"NaN"` is allowed unless either `:min` or `:max` is specified.
     - `:allow_infinity?` - (`boolean() | nil()`) whether to allow `"±Infinity"`. If `nil`,
     `"±Infinity"` is allowed based on `:min` and `:max`. If set to `true`, `"±Infinity"` is
     generated even if `:min` and `:max` are specified.
@@ -402,30 +473,24 @@ defmodule MoreStreamData do
   @doc """
   Generates a `t:Duration.t/0` struct.
 
-  Shrinks towards all values going to 0. Keep in mind the values in
-  `Duration.t()` structs can be negative. Therefore calling
-  `duration(min: Duration.new!(day: 1))` can generate `Duration.new!(day: -20)`
-
   ## Options
     - `:min` - (`t:Duration.t/0` `|` `t:Keyword.t/0`) the minimum duration to generate.
     - `:max` - (`t:Duration.t/0` `|` `t:Keyword.t/0`) the maximum duration to generate.
 
-  Keep in mind that units are collapsed into months, seconds and microseconds.
-  Therefore passing `min: [week: 5]` can set any value between `:microsecond` and `:week`,
-  but `:year` and `:month` are always set to 0. This is because there is no conversion
-  from `week` to `month`.
+  Keep in mind that units are collapsed into months, seconds and microseconds when normalizing
+  bounds. Because `%Duration{}` fields default to `0`, passing `min: [week: 5]` also sets
+  a `month >= 0` lower bound (so positive `:year` and `:month` values may be generated).
 
   ## Shrinking
-  Shrinks towards zero values. Keep in mind the values in `t:Duration.t/0` structs
-  can be negative. Therefore calling `duration(min: Duration.new!(day: 1))`
-  can generate `Duration.new!(day: -20)`
+  Shrinks towards zero values. Keep in mind that individual unit fields in `t:Duration.t/0`
+  structs can be negative as long as the normalized total respects `:min` and `:max`.
   """
   @spec duration(Keyword.t()) :: StreamData.t(Duration.t())
   def duration(opts \\ []) when is_list(opts) do
     case {opts[:min], opts[:max]} do
       {nil, nil} -> unbounded_duration()
       {min, _} when is_list(min) -> duration(Keyword.update!(opts, :min, &Duration.new!/1))
-      {_, max} when is_list(max) -> duration(Keyword.update!(opts, :min, &Duration.new!/1))
+      {_, max} when is_list(max) -> duration(Keyword.update!(opts, :max, &Duration.new!/1))
       {min, max} -> bounded_duration(normalize(min), normalize(max))
     end
   end
@@ -434,11 +499,12 @@ defmodule MoreStreamData do
     StreamData.fixed_map(%{
       year: StreamData.integer(),
       month: StreamData.integer(),
+      week: StreamData.integer(),
       day: StreamData.integer(),
       hour: StreamData.integer(),
       minute: StreamData.integer(),
       second: StreamData.integer(),
-      microsecond: StreamData.tuple({StreamData.integer(), StreamData.integer(1..6)})
+      microsecond: StreamData.tuple({StreamData.integer(), StreamData.integer(0..6)})
     })
     |> StreamData.map(&(&1 |> Enum.to_list() |> Duration.new!()))
   end
@@ -480,9 +546,7 @@ defmodule MoreStreamData do
       normalized = normalize(duration)
       kw = Keyword.new(kw, fn {key, value} -> {key, value - normalized[:second]} end)
 
-      StreamData.bind(more_integer(kw), fn second ->
-        StreamData.constant(Map.put(duration, :second, second))
-      end)
+      StreamData.map(more_integer(kw), &Map.put(duration, :second, &1))
     end)
   end
 
@@ -496,11 +560,11 @@ defmodule MoreStreamData do
       normalized = normalize(duration)
       kw = Keyword.new(kw, fn {key, value} -> {key, value - normalized[:month]} end)
 
-      StreamData.bind(more_integer(kw), fn month ->
-        StreamData.constant(Map.put(duration, :month, month))
-      end)
+      StreamData.map(more_integer(kw), &Map.put(duration, :month, &1))
     end)
   end
+
+  @default_datetime_epoch ~U[2000-01-01 00:00:00Z]
 
   @doc """
   Generates `t:DateTime.t/0` structs.
@@ -520,14 +584,18 @@ defmodule MoreStreamData do
   - `:min` and/or `:max` provided -> towards `:min`
   - `:max` provided -> towards `:max`
   - `:date` and/or `:time` provided -> towards the combination of the generators
-  - No range provided: towards `DateTime.utc_now/0`
+  - No range provided: towards `~U[2000-01-01 00:00:00Z]`
   """
   @spec datetime(Keyword.t()) :: StreamData.t(DateTime.t())
   def datetime(opts \\ []) when is_list(opts) do
     case {opts[:min], opts[:max]} do
       {%DateTime{} = min, %DateTime{} = max} ->
-        seconds = DateTime.diff(max, min)
-        StreamData.map(StreamData.integer(0..seconds), &DateTime.add(min, &1, :second))
+        if DateTime.after?(min, max) do
+          raise ArgumentError, "min datetime > max datetime: #{min} > #{max}"
+        end
+
+        microseconds = DateTime.diff(max, min, :microsecond)
+        StreamData.map(StreamData.integer(0..microseconds), &DateTime.add(min, &1, :microsecond))
 
       {%DateTime{} = min, nil} ->
         StreamData.map(StreamData.non_negative_integer(), &DateTime.add(min, &1, :second))
@@ -537,6 +605,10 @@ defmodule MoreStreamData do
 
       {nil, nil} ->
         unbounded_datetime(opts)
+
+      {min, max} ->
+        raise ArgumentError,
+              "invalid options for datetime/1: min=#{inspect(min)}, max=#{inspect(max)}"
     end
   end
 
@@ -549,7 +621,7 @@ defmodule MoreStreamData do
       |> StreamData.map(fn {date, time} -> DateTime.new!(date, time) end)
     else
       StreamData.map(StreamData.integer(), fn seconds ->
-        DateTime.add(DateTime.utc_now(), seconds, :second)
+        DateTime.add(@default_datetime_epoch, seconds, :second)
       end)
     end
   end
@@ -557,7 +629,7 @@ defmodule MoreStreamData do
   @doc """
   Generates valid strings from a given regex.
 
-  Refer to the [README](./README.md#roadmap) for the list of supported regex features and patterns.
+  Refer to the [README](./README.md#regex-support) for the list of supported regex features and patterns.
 
   ## Options
   - `:character_set` - (`:printable | :all`) if set to `:printable` only
@@ -588,8 +660,9 @@ defmodule MoreStreamData do
 
     - `:max_length` - (`t:pos_integer/0`) the maximum length of the entire domain.
     Must be `4 <= :max_length <= 255` as per RFC-1035. Defaults to `255`.
-    - `:max_label_length` - (`t:pos_integer/0`) the maximum length of each label.
-    Must be `1 <= :max_label_length <= 63` as per RFC-1035. Defaults to `63`.
+    - `:max_label_length` - (`t:pos_integer/0`) the maximum length of each subdomain label
+    (excluding the top-level domain). Must be `1 <= :max_label_length <= 63` as per RFC-1035.
+    Defaults to `63`.
 
   ## Shrinking
 
@@ -599,15 +672,21 @@ defmodule MoreStreamData do
   @spec domain(Keyword.t()) :: StreamData.t(String.t())
   def domain(opts \\ []) do
     opts = validate_domain_opts(opts)
+    max_length = Keyword.fetch!(opts, :max_length)
+    max_label_length = Keyword.fetch!(opts, :max_label_length)
 
-    domain_gen = Domain.domain_gen(Keyword.fetch!(opts, :max_length))
-    label_gen = Domain.label_gen(Keyword.fetch!(opts, :max_label_length))
+    domain_gen = Domain.domain_gen(max_length)
 
     # Maximum number of subdomains is 126:
     # 1 character subdomain, 1 "." character = 252, leaving 3 characters for TLD + "."
-    StreamData.tuple({StreamData.list_of(label_gen, max_length: 126), domain_gen})
-    |> StreamData.bind(fn {labels, tld} ->
-      StreamData.constant(take_labels(labels, opts[:max_length], tld))
+    StreamData.bind(domain_gen, fn tld ->
+      remaining = max_length - String.length(tld) - 1
+      label_gen = Domain.label_gen(min(max_label_length, remaining))
+
+      StreamData.list_of(label_gen, min_length: 1, max_length: 126)
+      |> StreamData.map(fn [first | rest] ->
+        take_labels(rest, max_length, first <> "." <> tld)
+      end)
     end)
   end
 
@@ -697,8 +776,8 @@ defmodule MoreStreamData do
   def email(opts \\ []) do
     max_length = Keyword.get(opts, :max_length, 254)
 
-    if max_length < 6 do
-      raise ArgumentError, ":max_length must be >= 6, got: #{max_length}"
+    if not is_integer(max_length) or max_length < 6 do
+      raise ArgumentError, ":max_length must be >= 6, got: #{inspect(max_length)}"
     end
 
     # a@b.cd ->
@@ -717,13 +796,17 @@ defmodule MoreStreamData do
         # Ensure there is at least one dot in the email. Although "john@com" is technically valid,
         # it is not practically valid, and we always want "john@${a}.${b}".
         # For the domain length, we have to subtract the local part, and 1 extra value for @
+        domain_max_length = max_length - 1 - String.length(local)
+
         gen =
           opts
           |> Keyword.get_lazy(:domains, fn ->
-            domain(max_length: max_length - 1 - String.length(local))
+            domain(max_length: min(255, domain_max_length))
           end)
-          |> StreamData.filter(fn domain -> String.contains?(domain, ".") end)
-          |> StreamData.bind(fn domain -> StreamData.constant("#{local}@#{domain}") end)
+          |> StreamData.filter(fn domain ->
+            String.contains?(domain, ".") and String.length(domain) <= domain_max_length
+          end)
+          |> StreamData.map(&"#{local}@#{&1}")
 
         {:cont, gen}
       end
@@ -748,21 +831,36 @@ defmodule MoreStreamData do
   ## Shrinking
   Shrinks towards smaller lists and in the same order as the original input
   """
-  @spec sample(Enum.t()) :: StreamData.t(list())
+  @spec sample(Enum.t(), Keyword.t()) :: StreamData.t(list())
   def sample(enum, opts \\ []) do
     elements = Enum.to_list(enum)
+    len = length(elements)
 
-    opts =
-      opts
-      |> Keyword.put_new(:min_length, 0)
-      |> Keyword.put_new_lazy(:max_length, fn -> length(elements) end)
+    min_length = Keyword.get(opts, :min_length, 0)
+    max_length = Keyword.get(opts, :max_length, len)
 
-    if opts[:min_length] > opts[:max_length] do
-      raise ArgumentError, "min_length > max_length: #{opts[:min_length]} > #{opts[:max_length]}"
+    if not is_integer(min_length) or min_length < 0 do
+      raise ArgumentError,
+            "min_length must be a non-negative integer, got: #{inspect(min_length)}"
     end
 
+    if not is_integer(max_length) or max_length < 0 do
+      raise ArgumentError,
+            "max_length must be a non-negative integer, got: #{inspect(max_length)}"
+    end
+
+    if min_length > max_length do
+      raise ArgumentError, "min_length > max_length: #{min_length} > #{max_length}"
+    end
+
+    if min_length > len do
+      raise ArgumentError, "min_length > length of enum: #{min_length} > #{len}"
+    end
+
+    effective_max = min(max_length, len)
+
     StreamData.tuple(
-      {StreamData.shuffle(elements), StreamData.integer(opts[:min_length]..opts[:max_length])}
+      {StreamData.shuffle(elements), StreamData.integer(min_length..effective_max)}
     )
     |> StreamData.map(fn {shuffled, to_take} -> Enum.take(shuffled, to_take) end)
   end

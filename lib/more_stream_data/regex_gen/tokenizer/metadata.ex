@@ -3,7 +3,7 @@ defmodule MoreStreamData.RegexGen.Tokenizer.Metadata do
   defstruct anchor_start?: false, anchor_end?: false, line_start?: false, line_end?: false
 
   @type t :: %__MODULE__{
-          anchor_end?: boolean(),
+          anchor_start?: boolean(),
           anchor_end?: boolean(),
           line_end?: boolean(),
           line_start?: boolean()

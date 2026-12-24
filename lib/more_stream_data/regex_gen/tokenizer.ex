@@ -3,6 +3,7 @@ defmodule MoreStreamData.RegexGen.Tokenizer do
 
   require Logger
 
+  import Bitwise
   import MoreStreamData.RegexGen.Tokenizer.Tokens
   alias MoreStreamData.Exceptions.UnsupportedToken
 
@@ -19,7 +20,6 @@ defmodule MoreStreamData.RegexGen.Tokenizer do
     ?r => ?\r,
     ?n => ?\n,
     ?f => ?\f,
-    ?c => 28,
     ?e => ?\e
   }
 
@@ -39,11 +39,12 @@ defmodule MoreStreamData.RegexGen.Tokenizer do
            | :non_vertical_space}
 
   @type special_quantifier :: :star | :plus | :question
-  @type range_quantifier :: {non_neg_integer(), non_neg_integer()}
-  @type quantifier :: {:quantifier, special_quantifier() | range_quantifier(), :greedy | :lazy}
+  @type range_quantifier :: {non_neg_integer(), non_neg_integer() | nil}
+  @type quantifier ::
+          {:quantifier, special_quantifier() | range_quantifier(), :greedy | :lazy | :possessive}
 
   @type character_class ::
-          {:character_class, :negation | :positive, [range() | literal() | meta_sequence()]}
+          {:character_class, :negative | :positive, [range() | literal() | meta_sequence()]}
 
   @type token ::
           :lparen
@@ -72,7 +73,8 @@ defmodule MoreStreamData.RegexGen.Tokenizer do
   def tokenize(pattern) when is_binary(pattern), do: tokenize(to_codepoints(pattern), [])
 
   # Base case, finished parsing
-  defp tokenize([], acc), do: acc |> add_empty() |> Enum.reverse() |> add_concat()
+  defp tokenize([], []), do: []
+  defp tokenize([], acc), do: acc |> Enum.reverse() |> add_empty() |> add_concat()
 
   # Line and string delimiters
   defp tokenize([?\\, ?A | rest], acc), do: tokenize(rest, [:string_start | acc])
@@ -108,6 +110,16 @@ defmodule MoreStreamData.RegexGen.Tokenizer do
   # Non-capture group. Keep the paren but ignore the fact that it's non-capturing
   defp tokenize([?(, ??, ?: | rest], acc), do: tokenize(rest, [:lparen | acc])
 
+  # Python-style named capture group (?P<name>...)
+  defp tokenize([?(, ??, ?P, ?< | rest], acc) do
+    tokenize(discard_named_group(rest), [:lparen | acc])
+  end
+
+  # Python-style named backreference (?P=name)
+  defp tokenize([?(, ??, ?P, ?= | _rest], _) do
+    raise UnsupportedToken, token: "(?P="
+  end
+
   defp tokenize([?(, ??, ?< | rest], acc) do
     # Named capture group in the form of (?<name>...) remove everything between <>
     tokenize(discard_named_group(rest), [:lparen | acc])
@@ -115,6 +127,16 @@ defmodule MoreStreamData.RegexGen.Tokenizer do
 
   # Inline comment in the form of (?# comment ). Discard it
   defp tokenize([?(, ??, ?# | rest], acc), do: tokenize(discard_comment(rest), acc)
+
+  # Any other (?...) construct (inline modifiers like (?i), (?i:...), (?|...), (?R), etc.)
+  defp tokenize([?(, ?? | rest], _) do
+    raise UnsupportedToken, token: extract_unsupported_group(rest)
+  end
+
+  # PCRE verbs / newline mode settings such as (*ANYCRLF), (*UTF), etc.
+  defp tokenize([?(, ?* | rest], _) do
+    raise UnsupportedToken, token: extract_pcre_verb(rest)
+  end
 
   defp tokenize([?( | rest], acc), do: tokenize(rest, [:lparen | acc])
   defp tokenize([?) | rest], acc), do: tokenize(rest, [:rparen | acc])
@@ -140,13 +162,17 @@ defmodule MoreStreamData.RegexGen.Tokenizer do
     tokenize(rest, [to_quantifier(q, quantifier_mode_lazy()) | acc])
   end
 
+  defp tokenize([q, ?+ | rest], acc) when q in @quantifiers do
+    tokenize(rest, [to_quantifier(q, quantifier_mode_possessive()) | acc])
+  end
+
   defp tokenize([q | rest], acc) when q in @quantifiers,
     do: tokenize(rest, [to_quantifier(q) | acc])
 
-  defp tokenize([?{ | rest] = pattern, acc) do
-    case repetitions(pattern) do
+  defp tokenize([?{ | rest], acc) do
+    case parse_repetition(rest) do
       nil -> tokenize(rest, [literal(?{) | acc])
-      {prefix, token} -> tokenize(pattern -- prefix, [token | acc])
+      {token, remaining} -> tokenize(remaining, [token | acc])
     end
   end
 
@@ -154,20 +180,28 @@ defmodule MoreStreamData.RegexGen.Tokenizer do
     tokenize(rest, [to_meta_sequence(seq) | acc])
   end
 
+  defp tokenize([?\\, ?c, char | rest], acc) when char in 0x20..0x7E do
+    tokenize(rest, [{:literal, control_char(char)} | acc])
+  end
+
   defp tokenize([?\\, ?x, ?{ | rest], acc) do
-    # Consume until we hit a `}` and convert to binary
+    # Consume until we hit a `}` and convert to integer
     {hex_digits, rest} = consume_hex([], rest)
-    {value, ""} = Integer.parse(hex_digits, 16)
+    value = if(hex_digits == "", do: 0, else: String.to_integer(hex_digits, 16))
     tokenize(rest, [{:literal, value} | acc])
   end
 
-  defp tokenize([?\\, ?x, d1, d2 | rest], acc) do
-    {hex, ""} = Integer.parse(<<d1, d2>>, 16)
-    tokenize(rest, [{:literal, hex} | acc])
+  defp tokenize([?\\, ?x | rest], acc) do
+    {value, remaining} = consume_hex_up_to_two(rest)
+    tokenize(remaining, [{:literal, value} | acc])
   end
 
   defp tokenize([?\\, ?b | _rest], _acc) do
     raise UnsupportedToken, token: <<?\\, ?b>>
+  end
+
+  defp tokenize([?\\, ?B | _rest], _acc) do
+    raise UnsupportedToken, token: <<?\\, ?B>>
   end
 
   defp tokenize([?\\, char | rest], acc) do
@@ -177,7 +211,7 @@ defmodule MoreStreamData.RegexGen.Tokenizer do
       true -> nil
     end
     |> case do
-      nil -> raise UnsupportedToken, token: <<?\\, char>>
+      nil -> raise UnsupportedToken, token: <<?\\, char::utf8>>
       value -> tokenize(rest, [{:literal, value} | acc])
     end
   end
@@ -195,30 +229,38 @@ defmodule MoreStreamData.RegexGen.Tokenizer do
   # Nothing else matched, treat as literal
   defp tokenize([char | rest], acc), do: tokenize(rest, [literal(char) | acc])
 
-  # We can have nested groups inside, keep track of how many rparens left we have to see
-  # until reaching the last one
-  defp discard_zero_width_assertion(str, rparens_left \\ 0)
+  # We can have nested groups and character classes inside; keep track of
+  # nesting depth and class state until reaching the matching ')'
+  defp discard_zero_width_assertion(str, rparens_left \\ 0, in_class? \\ false)
 
-  defp discard_zero_width_assertion([?\\, ?) | rest], rparens_left) do
-    discard_zero_width_assertion(rest, rparens_left)
+  defp discard_zero_width_assertion([?\\, _ | rest], rparens_left, in_class?) do
+    discard_zero_width_assertion(rest, rparens_left, in_class?)
   end
 
-  defp discard_zero_width_assertion([?\\, ?( | rest], rparens_left) do
-    discard_zero_width_assertion(rest, rparens_left)
+  defp discard_zero_width_assertion([?[ | rest], rparens_left, false) do
+    discard_zero_width_assertion(rest, rparens_left, true)
   end
 
-  defp discard_zero_width_assertion([?( | rest], rparens_left) do
-    discard_zero_width_assertion(rest, rparens_left + 1)
+  defp discard_zero_width_assertion([?] | rest], rparens_left, true) do
+    discard_zero_width_assertion(rest, rparens_left, false)
   end
 
-  defp discard_zero_width_assertion([?) | rest], 0), do: rest
-
-  defp discard_zero_width_assertion([?) | rest], rparens_left) when rparens_left > 0 do
-    discard_zero_width_assertion(rest, rparens_left - 1)
+  defp discard_zero_width_assertion([_ | rest], rparens_left, true) do
+    discard_zero_width_assertion(rest, rparens_left, true)
   end
 
-  defp discard_zero_width_assertion([_ | rest], rparens_left) do
-    discard_zero_width_assertion(rest, rparens_left)
+  defp discard_zero_width_assertion([?( | rest], rparens_left, false) do
+    discard_zero_width_assertion(rest, rparens_left + 1, false)
+  end
+
+  defp discard_zero_width_assertion([?) | rest], 0, false), do: rest
+
+  defp discard_zero_width_assertion([?) | rest], rparens_left, false) when rparens_left > 0 do
+    discard_zero_width_assertion(rest, rparens_left - 1, false)
+  end
+
+  defp discard_zero_width_assertion([_ | rest], rparens_left, false) do
+    discard_zero_width_assertion(rest, rparens_left, false)
   end
 
   defp discard_named_group([?> | rest]), do: rest
@@ -228,30 +270,87 @@ defmodule MoreStreamData.RegexGen.Tokenizer do
   defp discard_comment([?) | rest]), do: rest
   defp discard_comment([_ | rest]), do: discard_comment(rest)
 
-  defp atomic_group([?| | rest], acc) do
-    # Discard until we find the closing ')'. Then put the accumulated values
+  defp atomic_group(rest, acc, depth \\ 0, in_class? \\ false)
+
+  defp atomic_group([?\\, c | rest], acc, depth, in_class?) do
+    atomic_group(rest, [c, ?\\ | acc], depth, in_class?)
+  end
+
+  defp atomic_group([?[ | rest], acc, depth, false) do
+    atomic_group(rest, [?[ | acc], depth, true)
+  end
+
+  defp atomic_group([?] | rest], acc, depth, true) do
+    atomic_group(rest, [?] | acc], depth, false)
+  end
+
+  defp atomic_group([c | rest], acc, depth, true) do
+    atomic_group(rest, [c | acc], depth, true)
+  end
+
+  defp atomic_group([?( | rest], acc, depth, false) do
+    atomic_group(rest, [?( | acc], depth + 1, false)
+  end
+
+  defp atomic_group([?| | rest], acc, 0, false) do
+    # Discard until we find the matching closing ')'. Then put the accumulated values
     # back and tokenize everything
-    Enum.reverse([?) | acc]) ++ discard_rest_of_group(rest)
+    Enum.reverse([?) | acc]) ++ discard_rest_of_group(rest, 0, false)
   end
 
   # Special case when there was no "|"
-  defp atomic_group([?) | rest], acc), do: Enum.reverse([?) | acc]) ++ rest
+  defp atomic_group([?) | rest], acc, 0, false), do: Enum.reverse([?) | acc]) ++ rest
 
-  defp atomic_group([??, c | rest], acc), do: atomic_group(rest, [c, ?? | acc])
-  defp atomic_group([c | rest], acc), do: atomic_group(rest, [c | acc])
+  defp atomic_group([?) | rest], acc, depth, false) when depth > 0 do
+    atomic_group(rest, [?) | acc], depth - 1, false)
+  end
 
-  defp discard_rest_of_group([?) | rest]), do: rest
-  defp discard_rest_of_group([?\\, _escaped | rest]), do: discard_rest_of_group(rest)
-  defp discard_rest_of_group([_char | rest]), do: discard_rest_of_group(rest)
+  defp atomic_group([c | rest], acc, depth, false) do
+    atomic_group(rest, [c | acc], depth, false)
+  end
+
+  defp discard_rest_of_group([?\\, _escaped | rest], depth, in_class?) do
+    discard_rest_of_group(rest, depth, in_class?)
+  end
+
+  defp discard_rest_of_group([?[ | rest], depth, false) do
+    discard_rest_of_group(rest, depth, true)
+  end
+
+  defp discard_rest_of_group([?] | rest], depth, true) do
+    discard_rest_of_group(rest, depth, false)
+  end
+
+  defp discard_rest_of_group([_char | rest], depth, true) do
+    discard_rest_of_group(rest, depth, true)
+  end
+
+  defp discard_rest_of_group([?( | rest], depth, false) do
+    discard_rest_of_group(rest, depth + 1, false)
+  end
+
+  defp discard_rest_of_group([?) | rest], 0, false), do: rest
+
+  defp discard_rest_of_group([?) | rest], depth, false) when depth > 0 do
+    discard_rest_of_group(rest, depth - 1, false)
+  end
+
+  defp discard_rest_of_group([_char | rest], depth, false) do
+    discard_rest_of_group(rest, depth, false)
+  end
 
   # When inside character class "[]" everything is considered as literal except
   # for ranges like [a-z] and character classes like \w
-  @spec character_class(binary()) :: {list(token()), binary()}
+  @spec character_class(charlist()) :: {[token()], charlist()}
   defp character_class(pattern), do: character_class(pattern, [])
   defp character_class([?] | rest], items), do: {Enum.reverse(items), rest}
 
   defp character_class([?\\, ?- | rest], items) do
     character_class(rest, [{:literal, ?-} | items])
+  end
+
+  defp character_class([?\\, ?c, char | rest], items) when char in 0x20..0x7E do
+    character_class(rest, [{:literal, control_char(char)} | items])
   end
 
   defp character_class([char1, ?-, ?] | rest], items) do
@@ -263,7 +362,7 @@ defmodule MoreStreamData.RegexGen.Tokenizer do
   end
 
   defp character_class([low, ?-, high | _] = _pattern, _items) when low > high do
-    raise UnsupportedToken, token: <<low, ?-, high>>
+    raise UnsupportedToken, token: <<low::utf8, ?-, high::utf8>>
   end
 
   defp character_class([?\\, s | rest], items) when s in @meta_sequences do
@@ -282,7 +381,7 @@ defmodule MoreStreamData.RegexGen.Tokenizer do
     character_class(rest, [literal(char) | items])
   end
 
-  @spec to_quantifier(char(), :greedy | :lazy) :: quantifier()
+  @spec to_quantifier(char(), :greedy | :lazy | :possessive) :: quantifier()
   defp to_quantifier(char, mode \\ :greedy)
   defp to_quantifier(?*, mode), do: quantifier(:star, mode)
   defp to_quantifier(?+, mode), do: quantifier(:plus, mode)
@@ -300,74 +399,102 @@ defmodule MoreStreamData.RegexGen.Tokenizer do
   defp to_meta_sequence(?v), do: {:meta_sequence, :vertical_space}
   defp to_meta_sequence(?V), do: {:meta_sequence, :non_vertical_space}
 
-  @spec repetitions(String.t()) :: nil | {String.t(), quantifier()}
-  def repetitions(quantifier) when is_list(quantifier) do
-    quantifier_str = to_string(quantifier)
-    regex = ~r/^{(\d*),(\d*)}(\?)?|{(\d*)}(\?)?/
+  defp parse_repetition(chars) do
+    {low_digits, rest} = take_digits(chars, [])
 
-    case Regex.run(regex, quantifier_str) do
-      nil ->
+    case rest do
+      [?} | after_brace] when low_digits != [] ->
+        exact = List.to_integer(low_digits)
+        {mode, remaining} = parse_quantifier_mode(after_brace)
+        {quantifier(exact, exact, mode), remaining}
+
+      [?, | after_comma] ->
+        {high_digits, rest2} = take_digits(after_comma, [])
+        build_range_repetition(low_digits, high_digits, rest2)
+
+      _ ->
         nil
-
-      [s, "", "", "", exact] ->
-        exact = String.to_integer(exact)
-        {to_codepoints(s), quantifier(exact, exact, quantifier_mode_greedy())}
-
-      [s, "", "", "", exact, "?"] ->
-        exact = String.to_integer(exact)
-        {to_codepoints(s), quantifier(exact, exact, quantifier_mode_lazy())}
-
-      [s, "", high] ->
-        {to_codepoints(s), quantifier(0, String.to_integer(high), quantifier_mode_greedy())}
-
-      [s, "", high, "?"] ->
-        {to_codepoints(s), quantifier(0, String.to_integer(high), quantifier_mode_lazy())}
-
-      [s, low, ""] ->
-        {to_codepoints(s), quantifier(String.to_integer(low), nil, quantifier_mode_greedy())}
-
-      [s, low, "", "?"] ->
-        {to_codepoints(s), quantifier(String.to_integer(low), nil, quantifier_mode_lazy())}
-
-      [s, low, high] ->
-        {to_codepoints(s),
-         quantifier(String.to_integer(low), String.to_integer(high), quantifier_mode_greedy())}
-
-      [s, low, high, "?"] ->
-        {to_codepoints(s),
-         quantifier(String.to_integer(low), String.to_integer(high), quantifier_mode_lazy())}
     end
   end
 
-  defp add_empty(tokenized), do: add_empty(tokenized, [])
+  defp build_range_repetition([], [], _rest), do: nil
 
-  defp add_empty([], acc), do: acc
-
-  defp add_empty([:union, prec | rest], acc) when prec in [:lparen, :line_start, :string_start] do
-    add_empty(rest, [prec, :empty, :union | acc])
+  defp build_range_repetition([], high_digits, [?} | after_brace]) do
+    high = List.to_integer(high_digits)
+    {mode, remaining} = parse_quantifier_mode(after_brace)
+    {quantifier(0, high, mode), remaining}
   end
 
-  defp add_empty([suc, :union | rest], acc) when suc in [:rparen, :line_end, :string_end] do
-    add_empty(rest, [:union, :empty, suc | acc])
+  defp build_range_repetition(low_digits, [], [?} | after_brace]) do
+    low = List.to_integer(low_digits)
+    {mode, remaining} = parse_quantifier_mode(after_brace)
+    {quantifier(low, nil, mode), remaining}
+  end
+
+  defp build_range_repetition(low_digits, high_digits, [?} | after_brace]) do
+    low = List.to_integer(low_digits)
+    high = List.to_integer(high_digits)
+
+    if low <= high do
+      {mode, remaining} = parse_quantifier_mode(after_brace)
+      {quantifier(low, high, mode), remaining}
+    else
+      nil
+    end
+  end
+
+  defp build_range_repetition(_, _, _), do: nil
+
+  defp take_digits([d | rest], acc) when d in ?0..?9, do: take_digits(rest, [d | acc])
+  defp take_digits(rest, acc), do: {Enum.reverse(acc), rest}
+
+  defp parse_quantifier_mode([?? | rest]), do: {quantifier_mode_lazy(), rest}
+  defp parse_quantifier_mode([?+ | rest]), do: {quantifier_mode_possessive(), rest}
+  defp parse_quantifier_mode(rest), do: {quantifier_mode_greedy(), rest}
+
+  defp add_empty([:union | _] = tokens), do: add_empty(tokens, [:empty])
+  defp add_empty(tokens), do: add_empty(tokens, [])
+
+  defp add_empty([], acc), do: Enum.reverse(acc)
+
+  defp add_empty([:lparen, :rparen | rest], acc) do
+    add_empty(rest, [:rparen, :empty, :lparen | acc])
+  end
+
+  defp add_empty([prec, :union | rest], acc)
+       when prec in [:lparen, :line_start, :string_start, :union] do
+    add_empty([:union | rest], [:empty, prec | acc])
+  end
+
+  defp add_empty([:union], acc) do
+    Enum.reverse([:empty, :union | acc])
+  end
+
+  defp add_empty([:union, suc | rest], acc) when suc in [:rparen, :line_end, :string_end] do
+    add_empty([suc | rest], [:empty, :union | acc])
   end
 
   defp add_empty([head | rest], acc), do: add_empty(rest, [head | acc])
 
   defp add_concat(tokenized), do: add_concat(tokenized, [])
-  defp add_concat([], acc), do: acc
-  defp add_concat([elem], acc), do: [elem | acc]
+  defp add_concat([], acc), do: Enum.reverse(acc)
+  defp add_concat([elem], acc), do: Enum.reverse([elem | acc])
 
-  defp add_concat([head, next | rest], acc) do
-    # Since the result is currently reversed we have to check backwards, meaning
-    # if the `head` can start an expression and `next` can end it
-    if can_end?(next) and can_start?(head) do
-      add_concat([next | rest], [:concat, head | acc])
+  defp add_concat([head | rest], acc) do
+    next_real = Enum.find(rest, fn token -> not non_token?(token) end)
+
+    if can_end?(head) and not is_nil(next_real) and can_start?(next_real) do
+      add_concat(rest, [:concat, head | acc])
     else
-      add_concat([next | rest], [head | acc])
+      add_concat(rest, [head | acc])
     end
   end
 
+  defp non_token?({:non_token, _}), do: true
+  defp non_token?(_), do: false
+
   defp can_end?(:rparen), do: true
+  defp can_end?(:empty), do: true
   defp can_end?({:literal, _}), do: true
   defp can_end?({:meta_sequence, _}), do: true
   defp can_end?({:character_class, _, _}), do: true
@@ -378,14 +505,43 @@ defmodule MoreStreamData.RegexGen.Tokenizer do
   defp can_end?(_), do: false
 
   defp can_start?(:lparen), do: true
+  defp can_start?(:empty), do: true
   defp can_start?({:literal, _}), do: true
   defp can_start?({:meta_sequence, _}), do: true
   defp can_start?({:character_class, _, _}), do: true
   defp can_start?(:any_character), do: true
   defp can_start?(:line_end), do: true
   defp can_start?(:string_end), do: true
-  defp can_start?({:non_token, _}), do: true
   defp can_start?(_), do: false
+
+  defp control_char(char) when char in ?a..?z, do: bxor(char - 32, 0x40)
+  defp control_char(char), do: bxor(char, 0x40)
+
+  defp hex_digit?(d), do: d in ?0..?9 or d in ?a..?f or d in ?A..?F
+
+  defp consume_hex_up_to_two([d1, d2 | rest]) do
+    cond do
+      hex_digit?(d1) and hex_digit?(d2) -> {String.to_integer(<<d1, d2>>, 16), rest}
+      hex_digit?(d1) -> {String.to_integer(<<d1>>, 16), [d2 | rest]}
+      true -> {0, [d1, d2 | rest]}
+    end
+  end
+
+  defp consume_hex_up_to_two([d1 | rest]) do
+    if hex_digit?(d1), do: {String.to_integer(<<d1>>, 16), rest}, else: {0, [d1 | rest]}
+  end
+
+  defp consume_hex_up_to_two([]), do: {0, []}
+
+  defp extract_pcre_verb(chars) do
+    verb = Enum.take_while(chars, &(&1 != ?)))
+    "(*#{List.to_string(verb)})"
+  end
+
+  defp extract_unsupported_group(chars) do
+    prefix = Enum.take_while(chars, &(&1 not in [?), ?:]))
+    "(?#{List.to_string(prefix)}"
+  end
 
   defp consume_hex(acc, [?} | rest]), do: {Enum.reverse(acc) |> to_string(), rest}
   defp consume_hex(acc, [d | rest]), do: consume_hex([d | acc], rest)

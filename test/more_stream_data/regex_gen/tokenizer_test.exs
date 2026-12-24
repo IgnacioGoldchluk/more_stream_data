@@ -38,6 +38,35 @@ defmodule MoreStreamData.RegexGen.TokenizerTest do
 
       assert matches_tokens(pattern, expected)
     end
+
+    test "tokenizes possessive quantifiers" do
+      pattern = ~r/a*+b++c?+d{2}+e{1,3}+f{2,}+g{,3}+/
+
+      expected = [
+        {:literal, ?a},
+        {:quantifier, :star, :possessive},
+        :concat,
+        {:literal, ?b},
+        {:quantifier, :plus, :possessive},
+        :concat,
+        {:literal, ?c},
+        {:quantifier, :question, :possessive},
+        :concat,
+        {:literal, ?d},
+        {:quantifier, {2, 2}, :possessive},
+        :concat,
+        {:literal, ?e},
+        {:quantifier, {1, 3}, :possessive},
+        :concat,
+        {:literal, ?f},
+        {:quantifier, {2, nil}, :possessive},
+        :concat,
+        {:literal, ?g},
+        {:quantifier, {0, 3}, :possessive}
+      ]
+
+      assert matches_tokens(pattern, expected)
+    end
   end
 
   describe "concrete repetition ranges" do
@@ -57,6 +86,43 @@ defmodule MoreStreamData.RegexGen.TokenizerTest do
       ]
 
       assert matches_tokens(pattern, expected)
+    end
+
+    test "treats '{}' and '{,}' and unanchored braces followed by quantifiers as literals" do
+      assert matches_tokens(~r/a{}/, [
+               {:literal, ?a},
+               :concat,
+               {:literal, ?{},
+               :concat,
+               {:literal, ?}}
+             ])
+
+      assert matches_tokens(~r/a{,}/, [
+               {:literal, ?a},
+               :concat,
+               {:literal, ?{},
+               :concat,
+               {:literal, ?,},
+               :concat,
+               {:literal, ?}}
+             ])
+
+      assert matches_tokens(~r/a{foo}b{3}/, [
+               {:literal, ?a},
+               :concat,
+               {:literal, ?{},
+               :concat,
+               {:literal, ?f},
+               :concat,
+               {:literal, ?o},
+               :concat,
+               {:literal, ?o},
+               :concat,
+               {:literal, ?}},
+               :concat,
+               {:literal, ?b},
+               {:quantifier, {3, 3}, :greedy}
+             ])
     end
 
     test "tokenizes ranges as range tuple with min and max" do
@@ -256,8 +322,8 @@ defmodule MoreStreamData.RegexGen.TokenizerTest do
       assert matches_tokens(pattern, expected)
     end
 
-    test "\\x is parsed as literal hex" do
-      pattern = ~r/ab\x123\x{F}\x{Fa}/
+    test "\\x is parsed as literal hex including 1-digit and empty braces" do
+      pattern = ~r/ab\x123\x{F}\x{Fa}\x0z\xF/
 
       expected = [
         {:literal, ?a},
@@ -270,28 +336,55 @@ defmodule MoreStreamData.RegexGen.TokenizerTest do
         :concat,
         {:literal, 0xF},
         :concat,
-        {:literal, 0xFA}
+        {:literal, 0xFA},
+        :concat,
+        {:literal, 0x0},
+        :concat,
+        {:literal, ?z},
+        :concat,
+        {:literal, 0xF}
       ]
 
       assert matches_tokens(pattern, expected)
     end
 
-    test "union '|' adds empty string when at the beginning or end of non-characters" do
-      pattern = ~r/^(|a)$/
+    test "union '|' and empty groups insert :empty properly" do
+      assert matches_tokens(~r/^(|a)$/, [
+               :line_start,
+               :concat,
+               :lparen,
+               :empty,
+               :union,
+               {:literal, ?a},
+               :rparen,
+               :concat,
+               :line_end
+             ])
 
-      expected = [
-        :line_start,
-        :concat,
-        :lparen,
-        :empty,
-        :union,
-        {:literal, ?a},
-        :rparen,
-        :concat,
-        :line_end
-      ]
+      assert matches_tokens(~r/|a/, [:empty, :union, {:literal, ?a}])
+      assert matches_tokens(~r/a|/, [{:literal, ?a}, :union, :empty])
+      assert matches_tokens(~r/a||b/, [{:literal, ?a}, :union, :empty, :union, {:literal, ?b}])
+      assert matches_tokens(~r/(|)/, [:lparen, :empty, :union, :empty, :rparen])
 
-      assert matches_tokens(pattern, expected)
+      assert matches_tokens(~r/^a|$/, [
+               :line_start,
+               :concat,
+               {:literal, ?a},
+               :union,
+               :empty,
+               :concat,
+               :line_end
+             ])
+
+      assert matches_tokens(~r/a()b/, [
+               {:literal, ?a},
+               :concat,
+               :lparen,
+               :empty,
+               :rparen,
+               :concat,
+               {:literal, ?b}
+             ])
     end
 
     test ". and | are parsed as special characters" do
@@ -408,7 +501,7 @@ defmodule MoreStreamData.RegexGen.TokenizerTest do
     end
 
     test "are tokenized as literals with their ASCII value" do
-      pattern = ~r/\v\V\t\a[\0\r\n\f\c\e]/
+      pattern = ~r/\v\V\t\a\cM[\0\r\n\f\cm\e]/
 
       expected = [
         {:meta_sequence, :vertical_space},
@@ -419,13 +512,15 @@ defmodule MoreStreamData.RegexGen.TokenizerTest do
         :concat,
         {:literal, ?\a},
         :concat,
+        {:literal, ?\r},
+        :concat,
         {:character_class, :positive,
          [
            {:literal, ?\0},
            {:literal, ?\r},
            {:literal, ?\n},
            {:literal, ?\f},
-           {:literal, 28},
+           {:literal, ?\r},
            {:literal, ?\e}
          ]}
       ]
@@ -451,7 +546,7 @@ defmodule MoreStreamData.RegexGen.TokenizerTest do
     end
 
     test "discard non-capturing and named group information" do
-      pattern = ~r/ab(?:c)(?<de>fg)/
+      pattern = ~r/ab(?:c)(?<de>fg)(?P<hi>jk)/
 
       expected = [
         {:literal, ?a},
@@ -466,10 +561,37 @@ defmodule MoreStreamData.RegexGen.TokenizerTest do
         {:literal, ?f},
         :concat,
         {:literal, ?g},
+        :rparen,
+        :concat,
+        :lparen,
+        {:literal, ?j},
+        :concat,
+        {:literal, ?k},
         :rparen
       ]
 
       assert matches_tokens(pattern, expected)
+    end
+
+    test "trailing and union-adjacent negative lookarounds do not leave dangling :concat" do
+      assert matches_tokens(~r/a(?!b)/, [
+               {:literal, ?a},
+               {:non_token, :negative_lookahead}
+             ])
+
+      assert matches_tokens(~r/(a(?!b)|c)/, [
+               :lparen,
+               {:literal, ?a},
+               {:non_token, :negative_lookahead},
+               :union,
+               {:literal, ?c},
+               :rparen
+             ])
+
+      assert matches_tokens(~r/(?![)])a/, [
+               {:non_token, :negative_lookahead},
+               {:literal, ?a}
+             ])
     end
 
     test "negative lookbehind returns non_token" do
@@ -529,10 +651,38 @@ defmodule MoreStreamData.RegexGen.TokenizerTest do
       end
     end
 
-    test "word boundary '\\b' raises" do
+    test "word boundary '\\b' and '\\B' raise" do
       assert_raise UnsupportedToken, "Unsupported token '\\b' (word boundary)", fn ->
         Tokenizer.tokenize(~r/[a-z]\b[a-z]+/ |> Regex.source())
       end
+
+      assert_raise UnsupportedToken, "Unsupported token '\\B' (non-word boundary)", fn ->
+        Tokenizer.tokenize(~r/[a-z]\B[a-z]+/ |> Regex.source())
+      end
+    end
+
+    test "inline modifiers, PCRE verbs, and Python backreferences raise UnsupportedToken" do
+      assert_raise UnsupportedToken, ~r/unsupported group or inline modifier/, fn ->
+        Tokenizer.tokenize("(?i)abc")
+      end
+
+      assert_raise UnsupportedToken, ~r/PCRE verb \/ newline mode setting/, fn ->
+        Tokenizer.tokenize("(*ANYCRLF)abc")
+      end
+
+      assert_raise UnsupportedToken, ~r/recursive reference/, fn ->
+        Tokenizer.tokenize("(?P<x>a)(?P=x)")
+      end
+    end
+
+    test "non-ASCII invalid range and escape raise valid UTF-8 UnsupportedToken" do
+      assert_raise UnsupportedToken,
+                   "Unsupported token 'é-á' (character range in wrong order)",
+                   fn -> Tokenizer.tokenize("[é-á]") end
+
+      assert_raise UnsupportedToken,
+                   "Unsupported token '\\é' (unknown escaped symbol)",
+                   fn -> Tokenizer.tokenize("\\é") end
     end
   end
 
@@ -550,7 +700,7 @@ defmodule MoreStreamData.RegexGen.TokenizerTest do
         {:literal, ?c}
       ]
 
-      matches_tokens(pattern, expected)
+      assert matches_tokens(pattern, expected)
     end
 
     test "keeps only first matching case" do
@@ -569,7 +719,31 @@ defmodule MoreStreamData.RegexGen.TokenizerTest do
         {:literal, ?h}
       ]
 
-      matches_tokens(pattern, expected)
+      assert matches_tokens(pattern, expected)
+    end
+
+    test "handles nested groups and escaped pipe inside atomic group" do
+      assert matches_tokens(~r/(?>a|(b))/, [:lparen, {:literal, ?a}, :rparen])
+
+      assert matches_tokens(~r/(?>(a|b)|c)/, [
+               :lparen,
+               :lparen,
+               {:literal, ?a},
+               :union,
+               {:literal, ?b},
+               :rparen,
+               :rparen
+             ])
+
+      assert matches_tokens(~r/(?>a\|b)/, [
+               :lparen,
+               {:literal, ?a},
+               :concat,
+               {:literal, ?|},
+               :concat,
+               {:literal, ?b},
+               :rparen
+             ])
     end
   end
 

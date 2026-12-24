@@ -1,6 +1,6 @@
 defmodule MoreStreamData.RegexGen.AST do
   @moduledoc false
-  alias MoreStreamData.Tokenizer
+  alias MoreStreamData.RegexGen.Tokenizer
 
   @delimiters [:line_start, :line_end, :string_start, :string_end]
 
@@ -13,11 +13,11 @@ defmodule MoreStreamData.RegexGen.AST do
           | :any_character
           | :line_start
           | :line_end
-          | :string_stat
+          | :string_start
           | :string_end
           | Tokenizer.meta_sequence()
           | {:quantifier, Tokenizer.special_quantifier() | Tokenizer.range_quantifier(),
-             :greedy | :lazy, ast()}
+             :greedy | :lazy | :possessive, ast()}
 
   @doc """
   Converts a tokenized regex to an AST that can later be used as a seed for
@@ -110,7 +110,7 @@ defmodule MoreStreamData.RegexGen.AST do
     merge_concat({:literal, to_list(l) ++ to_list(r1)}, r2)
   end
 
-  defp merge_concat({:concat, l1, {:literal, l2}}, {:literal, r}) do
+  defp merge_concat({:concat, {l1, {:literal, l2}}}, {:literal, r}) do
     merge_concat(l1, {:literal, to_list(l2) ++ to_list(r)})
   end
 

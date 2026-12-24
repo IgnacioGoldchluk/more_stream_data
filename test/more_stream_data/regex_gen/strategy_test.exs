@@ -195,6 +195,44 @@ defmodule MoreStreamData.RegexGen.StrategyTest do
       |> to_charlist()
       |> Enum.each(fn char -> assert Enum.member?(words, char) end)
     end
+
+    test "negative vertical space and non-vertical space work properly" do
+      verticals = [?\n, ?\v, ?\r, ?\f]
+
+      [non_v] = Strategy.from_regex(~r/^[^\v]{50}$/, []) |> Enum.take(1)
+
+      non_v
+      |> to_charlist()
+      |> Enum.each(fn char -> refute Enum.member?(verticals, char) end)
+
+      [only_v] = Strategy.from_regex(~r/^[^\V]{50}$/, []) |> Enum.take(1)
+
+      only_v
+      |> to_charlist()
+      |> Enum.each(fn char -> assert Enum.member?(verticals, char) end)
+    end
+
+    test "negative class matching only control/vertical characters does not crash" do
+      pattern = ~r/^[^\S\h]$/
+
+      for str <- Enum.take(Strategy.from_regex(pattern, []), 20) do
+        assert Regex.match?(pattern, str)
+      end
+    end
+
+    test "empty negative character class raises ArgumentError" do
+      assert_raise ArgumentError, "negative character class matches no characters", fn ->
+        Strategy.from_regex(~r/^[^\s\S]$/, [])
+      end
+    end
+
+    property "negative character class respects caseless (/i) modifier" do
+      pattern = ~r/^[^a-z]$/i
+
+      check all str <- Strategy.from_regex(pattern, []) do
+        assert Regex.match?(pattern, str)
+      end
+    end
   end
 
   describe "meta sequences" do
@@ -211,10 +249,26 @@ defmodule MoreStreamData.RegexGen.StrategyTest do
       end)
     end
 
-    test "blank only generates whitespace" do
-      x = Strategy.from_regex("^\\h{1,20}$", []) |> Enum.take(20)
+    test "blank only generates horizontal whitespace (space and tab)" do
+      samples = Strategy.from_regex("^\\h{1,20}$", []) |> Enum.take(20)
 
-      Enum.each(x, fn str -> assert String.trim(str) |> String.length() == 0 end)
+      Enum.each(samples, fn str ->
+        assert Regex.match?(~r/^\h{1,20}$/, str)
+      end)
+    end
+
+    property ":non_blank excludes both space and tab" do
+      pattern = ~r/^\H+$/
+
+      check all str <- Strategy.from_regex(pattern, character_set: :printable) do
+        assert Regex.match?(pattern, str)
+      end
+    end
+
+    test "control escape \\cM generates carriage return" do
+      [str] = Strategy.from_regex(~r/^\cM$/, []) |> Enum.take(1)
+      assert str == "\r"
+      assert Regex.match?(~r/^\cM$/, str)
     end
 
     property ":non_digit does not generate digits" do
@@ -273,6 +327,20 @@ defmodule MoreStreamData.RegexGen.StrategyTest do
         assert String.ends_with?(str, "asd")
         assert String.length(str) >= 3
       end
+    end
+  end
+
+  describe "remove_extended/1" do
+    test "preserves '#' and newline inside character classes" do
+      assert Strategy.remove_extended("^[#]$") == "^[#]$"
+      assert Strategy.remove_extended("^[a\nb]$") == "^[a\nb]$"
+    end
+
+    test "preserves escaped whitespace, escaped backslash before comment, and escaped ']' in class" do
+      assert Strategy.remove_extended("^\\ a$") == "^ a$"
+      assert Strategy.remove_extended("^\\\\# comment\n$") == "^\\\\$"
+      assert Strategy.remove_extended("^[a\\]#]$") == "^[a\\]#]$"
+      assert Strategy.remove_extended("(?# [ # ) a") == "(?# [ # )a"
     end
   end
 end

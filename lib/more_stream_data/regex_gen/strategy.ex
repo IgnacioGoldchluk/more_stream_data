@@ -1,6 +1,8 @@
 defmodule MoreStreamData.RegexGen.Strategy do
   @moduledoc false
 
+  require Logger
+
   alias MoreStreamData.RegexGen.{AST, Tokenizer}
   alias MoreStreamData.Utils
 
@@ -15,6 +17,7 @@ defmodule MoreStreamData.RegexGen.Strategy do
   @extended_ascii Enum.to_list(0..255)
   @extended_ascii_printable Enum.filter(@extended_ascii, &String.printable?(<<&1>>))
 
+  @blanks [?\s, ?\t]
   @whitespace ~c"\r\n\t\v\f\s"
 
   @doc """
@@ -29,6 +32,13 @@ defmodule MoreStreamData.RegexGen.Strategy do
     end
 
     options = parse_opts(regex, opts)
+
+    if :unicode in options[:regex_opts] do
+      Logger.warning(
+        "unicode modifier (/u) is not supported yet; falling back to ASCII generation"
+      )
+    end
+
     source = Regex.source(regex)
     pattern = if(:extended in options[:regex_opts], do: remove_extended(source), else: source)
 
@@ -40,8 +50,8 @@ defmodule MoreStreamData.RegexGen.Strategy do
     |> from_ast(options)
     |> StreamData.map(&to_string_and_metadata(&1, options))
     |> apply_caseless(options)
-    |> filter_if_zero_width_assertions(non_tokens, regex)
     |> apply_anchors(options)
+    |> filter_if_zero_width_assertions(non_tokens, regex)
     |> filter_length(opts[:max_length])
   end
 
@@ -67,7 +77,7 @@ defmodule MoreStreamData.RegexGen.Strategy do
   # '/u' -> use :printable from StreamData instead of ascii
   defp from_ast({:meta_sequence, :word}, _), do: StreamData.member_of(@word)
   defp from_ast({:meta_sequence, :digit}, _), do: StreamData.integer(?0..?9)
-  defp from_ast({:meta_sequence, :blank}, _), do: StreamData.constant(32)
+  defp from_ast({:meta_sequence, :blank}, _), do: StreamData.member_of(@blanks)
   defp from_ast({:meta_sequence, :space}, _), do: StreamData.member_of(spaces())
   defp from_ast({:meta_sequence, :non_word}, _), do: StreamData.member_of(@non_word)
   defp from_ast({:meta_sequence, :vertical_space}, _), do: StreamData.member_of(verticals())
@@ -83,7 +93,7 @@ defmodule MoreStreamData.RegexGen.Strategy do
   end
 
   defp from_ast({:meta_sequence, :non_blank}, opts) do
-    ascii_codepoint(opts[:character_set]) |> StreamData.filter(&(&1 != 32))
+    ascii_codepoint(opts[:character_set]) |> StreamData.filter(&(&1 not in @blanks))
   end
 
   defp from_ast({:meta_sequence, :non_space}, opts) do
@@ -105,10 +115,20 @@ defmodule MoreStreamData.RegexGen.Strategy do
     set |> Enum.map(&from_ast(&1, opts)) |> StreamData.one_of()
   end
 
-  defp from_ast({:character_class, :negative, set}, _opts) do
-    MapSet.difference(all_values(), all_values(set))
-    |> Enum.filter(&String.printable?(<<&1>>))
-    |> StreamData.member_of()
+  defp from_ast({:character_class, :negative, set}, opts) do
+    base = all_values(opts[:character_set])
+    excluded = all_values(set, base)
+
+    excluded =
+      if :caseless in opts[:regex_opts], do: expand_caseless(excluded), else: excluded
+
+    allowed = MapSet.difference(base, excluded)
+
+    if MapSet.size(allowed) == 0 do
+      raise ArgumentError, "negative character class matches no characters"
+    end
+
+    StreamData.member_of(allowed)
   end
 
   defp from_ast({:quantifier, quantifier, _greedy_lazy, expression}, opts) do
@@ -147,25 +167,39 @@ defmodule MoreStreamData.RegexGen.Strategy do
   defp verticals, do: MapSet.new([?\n, ?\v, ?\r, ?\f])
   defp digit, do: MapSet.new(?0..?9)
 
-  defp all_values(classes) when is_list(classes) do
-    classes |> Enum.map(&all_values/1) |> Enum.reduce(&MapSet.union/2)
+  defp all_values(classes, base) when is_list(classes) do
+    classes |> Enum.map(&all_values(&1, base)) |> Enum.reduce(&MapSet.union/2)
   end
 
-  defp all_values({:meta_sequence, :digit}), do: digit()
-  defp all_values({:meta_sequence, :non_digit}), do: not_values(digit())
-  defp all_values({:meta_sequence, :space}), do: spaces()
-  defp all_values({:meta_sequence, :non_space}), do: not_values(spaces())
-  defp all_values({:meta_sequence, :word}), do: MapSet.new(@word)
-  defp all_values({:meta_sequence, :non_word}), do: MapSet.new(@non_word)
-  defp all_values({:meta_sequence, :blank}), do: MapSet.new([?\s])
-  defp all_values({:meta_sequence, :non_blank}), do: not_values(MapSet.new([?\s]))
-  defp all_values({:range, {low, high}}), do: MapSet.new(low..high)
-  defp all_values({:literal, val}), do: MapSet.new([val])
+  defp all_values({:meta_sequence, :digit}, _base), do: digit()
+  defp all_values({:meta_sequence, :non_digit}, base), do: not_values(digit(), base)
+  defp all_values({:meta_sequence, :space}, _base), do: spaces()
+  defp all_values({:meta_sequence, :non_space}, base), do: not_values(spaces(), base)
+  defp all_values({:meta_sequence, :word}, _base), do: MapSet.new(@word)
+  defp all_values({:meta_sequence, :non_word}, base), do: not_values(MapSet.new(@word), base)
+  defp all_values({:meta_sequence, :blank}, _base), do: MapSet.new(@blanks)
+  defp all_values({:meta_sequence, :non_blank}, base), do: not_values(MapSet.new(@blanks), base)
+  defp all_values({:meta_sequence, :vertical_space}, _base), do: verticals()
 
-  defp all_values, do: MapSet.new(32..255)
+  defp all_values({:meta_sequence, :non_vertical_space}, base),
+    do: not_values(verticals(), base)
 
-  @spec not_values(MapSet.t()) :: MapSet.t()
-  defp not_values(other), do: MapSet.difference(all_values(), other)
+  defp all_values({:range, {low, high}}, _base), do: MapSet.new(low..high)
+  defp all_values({:literal, val}, _base), do: MapSet.new([val])
+
+  defp all_values(:printable), do: MapSet.new(@extended_ascii_printable)
+  defp all_values(:all), do: MapSet.new(0..127)
+
+  @spec not_values(MapSet.t(), MapSet.t()) :: MapSet.t()
+  defp not_values(other, base), do: MapSet.difference(base, other)
+
+  defp expand_caseless(set) do
+    Enum.reduce(set, set, fn
+      c, acc when c in ?a..?z -> MapSet.put(acc, c - 32)
+      c, acc when c in ?A..?Z -> MapSet.put(acc, c + 32)
+      _c, acc -> acc
+    end)
+  end
 
   # Modifiers and metadata
   defp apply_caseless(regex_metadata_gen, opts) do
@@ -255,52 +289,91 @@ defmodule MoreStreamData.RegexGen.Strategy do
   defp to_append(%Metadata{}, opts), do: ascii_string(opts[:character_set])
 
   def remove_extended(pattern) when is_binary(pattern) do
-    strip_ext(pattern, nil, <<>>)
+    pattern |> strip_ext(:normal, []) |> IO.iodata_to_binary()
   end
 
-  defp strip_ext(<<>>, _state, acc), do: acc
+  defp strip_ext(<<>>, _state, acc), do: Enum.reverse(acc)
 
-  # Newline found
-  defp strip_ext(<<?\n, rest::binary>>, state, acc) do
-    next_state = if(state == :class, do: :class, else: nil)
-    strip_ext(rest, next_state, acc)
+  # Inline comment (?#...) — keep verbatim until closing ')'
+  defp strip_ext(<<?), rest::binary>>, :inline_comment, acc) do
+    strip_ext(rest, :normal, [?) | acc])
   end
 
-  # Literals "[" and "#" add them again
-  defp strip_ext(<<?\\, ?[, rest::binary>>, nil, acc), do: strip_ext(rest, nil, acc <> "\\[")
-  # '#' we can add directly since it does not have a special meaning in regular regex
-  defp strip_ext(<<?\\, ?#, rest::binary>>, nil, acc), do: strip_ext(rest, nil, acc <> "#")
-
-  # Special case for (?#), will be deleted later by the tokenizer
-  defp strip_ext("(?#" <> rest, nil, acc), do: strip_ext(rest, nil, acc <> "(?#")
-
-  # Enter and exit class
-  defp strip_ext(<<?[, rest::binary>>, nil, acc), do: strip_ext(rest, :class, acc <> "[")
-  defp strip_ext(<<?], rest::binary>>, :class, acc), do: strip_ext(rest, nil, acc <> "]")
-
-  # Comment, ignore until newline
-  defp strip_ext(<<?#, rest::binary>>, state, acc) do
-    # We either enter a comment inside a class, a comment or we were already
-    # inside a comment and we continue
-    next_state = if(is_nil(state), do: :comment, else: state)
-    strip_ext(rest, next_state, acc)
+  defp strip_ext(<<chr, rest::binary>>, :inline_comment, acc) do
+    strip_ext(rest, :inline_comment, [chr | acc])
   end
 
-  # Anything inside comment, delete
+  # Line comment #...\n — discard until newline
+  defp strip_ext(<<?\n, rest::binary>>, :comment, acc) do
+    strip_ext(rest, :normal, acc)
+  end
+
   defp strip_ext(<<_, rest::binary>>, :comment, acc) do
     strip_ext(rest, :comment, acc)
   end
 
-  # Whitespace outside of class, delete too
-  defp strip_ext(<<char, rest::binary>>, nil, acc) when char in @whitespace do
-    strip_ext(rest, nil, acc)
+  # Inside character class [...] — keep everything verbatim (including #, \n, whitespace)
+  # Handle escaped characters like \] and \\ so \] does not exit :class prematurely
+  defp strip_ext(<<?\\, chr, rest::binary>>, :class, acc) do
+    strip_ext(rest, :class, [chr, ?\\ | acc])
+  end
+
+  defp strip_ext(<<?], rest::binary>>, :class, acc) do
+    strip_ext(rest, :normal, [?] | acc])
+  end
+
+  defp strip_ext(<<chr, rest::binary>>, :class, acc) do
+    strip_ext(rest, :class, [chr | acc])
+  end
+
+  # Normal state
+  # '#' can be added directly since it has no special meaning outside /x mode
+  defp strip_ext(<<?\\, ?#, rest::binary>>, :normal, acc) do
+    strip_ext(rest, :normal, [?# | acc])
+  end
+
+  # Escaped whitespace in /x mode is a literal whitespace character
+  defp strip_ext(<<?\\, ws, rest::binary>>, :normal, acc) when ws in @whitespace do
+    strip_ext(rest, :normal, [ws | acc])
+  end
+
+  # Preserve any other escaped character (including \\, \[, \], \d, etc.)
+  defp strip_ext(<<?\\, chr, rest::binary>>, :normal, acc) do
+    strip_ext(rest, :normal, [chr, ?\\ | acc])
+  end
+
+  # Special case for (?#...), will be deleted later by the tokenizer
+  defp strip_ext("(?#" <> rest, :normal, acc) do
+    strip_ext(rest, :inline_comment, ["(?#" | acc])
+  end
+
+  # Enter character class (handle leading ']' right after '[' or '[^')
+  defp strip_ext("[^]" <> rest, :normal, acc) do
+    strip_ext(rest, :class, ["[^]" | acc])
+  end
+
+  defp strip_ext("[]" <> rest, :normal, acc) do
+    strip_ext(rest, :class, ["[]" | acc])
+  end
+
+  defp strip_ext(<<?[, rest::binary>>, :normal, acc) do
+    strip_ext(rest, :class, [?[ | acc])
+  end
+
+  # Comment, ignore until newline
+  defp strip_ext(<<?#, rest::binary>>, :normal, acc) do
+    strip_ext(rest, :comment, acc)
+  end
+
+  # Whitespace outside of class, delete
+  defp strip_ext(<<char, rest::binary>>, :normal, acc) when char in @whitespace do
+    strip_ext(rest, :normal, acc)
   end
 
   # Anything else is kept
-  defp strip_ext(<<chr, rest::binary>>, nil, acc), do: strip_ext(rest, nil, acc <> <<chr>>)
-
-  # Inside class we have to keep everything
-  defp strip_ext(<<chr, rest::binary>>, :class, acc), do: strip_ext(rest, :class, acc <> <<chr>>)
+  defp strip_ext(<<chr, rest::binary>>, :normal, acc) do
+    strip_ext(rest, :normal, [chr | acc])
+  end
 
   defp ascii_string(:all), do: StreamData.string(@extended_ascii)
   defp ascii_string(:printable), do: StreamData.string(@extended_ascii_printable)
@@ -345,7 +418,7 @@ defmodule MoreStreamData.RegexGen.Strategy do
     supported_zwa = [:negative_lookahead, :negative_lookbehind]
 
     if Enum.any?(supported_zwa, &(&1 in non_tokens)) do
-      StreamData.filter(gen, fn {str, _metadata} -> Regex.match?(regex, str) end)
+      StreamData.filter(gen, fn str -> Regex.match?(regex, str) end)
     else
       gen
     end

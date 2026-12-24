@@ -29,6 +29,26 @@ defmodule MoreStreamDataTest do
       assert_raise ArgumentError, fn ->
         Enum.take(ip_address(network: "255.255.128.0/16"), 1)
       end
+
+      assert_raise ArgumentError, fn ->
+        Enum.take(ip_address(network: "10.0.0.0/33"), 1)
+      end
+
+      assert_raise ArgumentError, fn ->
+        Enum.take(ip_address(network: "2001:db8::/129"), 1)
+      end
+
+      assert_raise ArgumentError, fn ->
+        Enum.take(ip_address(network: "0.0.0.0/-1"), 1)
+      end
+
+      assert_raise ArgumentError, fn ->
+        ip_address(version: 5)
+      end
+
+      assert_raise ArgumentError, fn ->
+        ip_address(network: 123)
+      end
     end
 
     property "unspecified generates either IPv4 or IPv6 randomly" do
@@ -87,7 +107,7 @@ defmodule MoreStreamDataTest do
       max = Time.utc_now()
 
       check all time <- time(max: max) do
-        assert Time.after?(max, time)
+        refute Time.after?(time, max)
       end
     end
 
@@ -95,7 +115,7 @@ defmodule MoreStreamDataTest do
       min = Time.utc_now()
 
       check all time <- time(min: min) do
-        assert Time.after?(time, min)
+        refute Time.before?(time, min)
       end
     end
 
@@ -104,8 +124,8 @@ defmodule MoreStreamDataTest do
       max = ~T[09:08:07.6543]
 
       check all time <- time(min: min, max: max) do
-        assert Time.after?(max, time)
-        assert Time.after?(time, min)
+        refute Time.after?(time, max)
+        refute Time.before?(time, min)
       end
     end
   end
@@ -145,11 +165,11 @@ defmodule MoreStreamDataTest do
     end
 
     test "eventually draws 'NaN' when allow_nan?: true" do
-      Enum.take_while(decimal(allow_nan?: true), &Decimal.nan?/1)
+      assert Enum.any?(Enum.take(decimal(allow_nan?: true), 200), &Decimal.nan?/1)
     end
 
     test "eventually draws Infinity when allow_infinity?: true" do
-      Enum.take_while(decimal(allow_infinity?: true), &Decimal.inf?/1)
+      assert Enum.any?(Enum.take(decimal(allow_infinity?: true), 200), &Decimal.inf?/1)
     end
   end
 
@@ -223,12 +243,56 @@ defmodule MoreStreamDataTest do
         Enum.take(more_float(exclude_max?: true, min: 10.0), 1)
       end
     end
+
+    test "raises when excluding boundaries leaves an empty float range" do
+      assert_raise ArgumentError, fn ->
+        more_float(min: 1.0, max: 1.0, exclude_min?: true)
+      end
+
+      assert_raise ArgumentError, fn ->
+        more_float(min: 1.0, max: 1.0, exclude_max?: true)
+      end
+
+      assert_raise ArgumentError, fn ->
+        more_float(min: 2.0, max: 1.0)
+      end
+
+      <<smallest_positive::64-float>> = <<0::1, 0::11, 1::52>>
+
+      assert_raise ArgumentError, fn ->
+        more_float(min: 0.0, max: smallest_positive, exclude_min?: true, exclude_max?: true)
+      end
+
+      assert_raise ArgumentError, fn ->
+        more_float(min: 0.0, exclude_min?: :yes)
+      end
+    end
   end
 
   describe "duration/1" do
     property "unspecified min/max generates unbounded durations" do
       check all duration <- duration() do
         DateTime.utc_now() |> DateTime.shift(duration)
+      end
+    end
+
+    test "accepts keyword lists for :min and :max" do
+      [d1] = duration(max: [hour: 1]) |> Enum.take(1)
+      assert %Duration{} = d1
+
+      [d2] = duration(min: [minute: 1], max: [hour: 1]) |> Enum.take(1)
+      assert %Duration{} = d2
+    end
+
+    property "generates durations <= max when :max is a keyword list" do
+      max_kw = [hour: 1]
+      max_duration = Duration.new!(max_kw)
+
+      check all duration <- duration(max: max_kw) do
+        now = DateTime.utc_now()
+
+        refute DateTime.shift(now, max_duration)
+               |> DateTime.before?(DateTime.shift(now, duration))
       end
     end
 
@@ -258,8 +322,36 @@ defmodule MoreStreamDataTest do
   end
 
   describe "datetime/1" do
-    test "generates datetimes with unspecified ranges" do
-      datetime() |> Enum.take(10) |> Enum.all?(fn %DateTime{} = _dt -> true end)
+    test "generates datetimes with unspecified ranges deterministically" do
+      sample1 = datetime() |> StreamData.seeded(42) |> Enum.take(10)
+      sample2 = datetime() |> StreamData.seeded(42) |> Enum.take(10)
+
+      assert Enum.all?(sample1, fn %DateTime{} -> true end)
+      assert sample1 == sample2
+    end
+
+    test "raises when :min is after :max or options are invalid" do
+      assert_raise ArgumentError, fn ->
+        datetime(min: ~U[2026-01-10 00:00:00Z], max: ~U[2026-01-01 00:00:00Z])
+      end
+
+      assert_raise ArgumentError, fn ->
+        datetime(min: ~U[2026-01-01 00:00:00.900000Z], max: ~U[2026-01-01 00:00:00.100000Z])
+      end
+
+      assert_raise ArgumentError, fn ->
+        datetime(min: :invalid)
+      end
+    end
+
+    property "generates datetimes within sub-second :min and :max bounds" do
+      min = ~U[2026-01-01 00:00:00.100000Z]
+      max = ~U[2026-01-01 00:00:00.900000Z]
+
+      check all dt <- datetime(min: min, max: max) do
+        refute DateTime.before?(dt, min)
+        refute DateTime.after?(dt, max)
+      end
     end
 
     property "generates datetimes greater than or equal to :min" do
@@ -300,13 +392,22 @@ defmodule MoreStreamDataTest do
     property "unbounded domain generates labels and domains according to RFC-1035" do
       check all dom <- domain() do
         assert String.length(dom) <= 255
+        assert String.contains?(dom, ".")
         [_tld | labels] = String.split(dom, ".") |> Enum.reverse()
+        assert labels != []
 
         Enum.each(labels, fn l ->
           assert String.length(l) <= 63
           refute String.starts_with?(l, "-")
           refute String.ends_with?(l, "-")
         end)
+      end
+    end
+
+    test "domain with min max_length: 4 always includes a subdomain label" do
+      for dom <- Enum.take(domain(max_length: 4), 20) do
+        assert String.length(dom) == 4
+        assert String.contains?(dom, ".")
       end
     end
 
@@ -388,6 +489,21 @@ defmodule MoreStreamDataTest do
         assert Enum.member?(domains, domain)
       end
     end
+
+    property "enforces max_length even when custom :domains are provided" do
+      domains = StreamData.member_of(["a.co", "verylongdomain.example.com"])
+
+      check all email <- email(domains: domains, max_length: 10) do
+        assert String.length(email) <= 10
+      end
+    end
+
+    test "accepts max_length >= 258 without crashing domain/1" do
+      for email <- Enum.take(email(max_length: 260), 10) do
+        assert String.length(email) <= 260
+        assert String.contains?(email, "@")
+      end
+    end
   end
 
   describe "from_regex/1" do
@@ -465,6 +581,45 @@ defmodule MoreStreamDataTest do
       end
     end
 
+    property "unanchored negative lookbehind matches after anchor expansion" do
+      regex = ~r/(?<!\$)foo/
+
+      check all str <- from_regex(regex, character_set: :printable) do
+        assert Regex.match?(regex, str)
+      end
+    end
+
+    property "trailing negative lookahead generates matching strings" do
+      regex = ~r/a(?!b)/
+
+      check all str <- from_regex(regex, character_set: :printable) do
+        assert Regex.match?(regex, str)
+      end
+    end
+
+    property "possessive quantifiers generate matching strings" do
+      regex = ~r/^a{1,2}+b++c?+d*+$/
+
+      check all str <- from_regex(regex) do
+        assert Regex.match?(regex, str)
+      end
+    end
+
+    property "extended mode preserves '#', '\\n', escaped space, and '\\]' in classes" do
+      regex = ~r"""
+      ^[#]        # hash inside class
+      \           # escaped literal space
+      [a\]#]      # escaped closing bracket followed by hash
+      \\          # literal backslash before comment
+      (?# [ # )   # inline comment containing [ and #
+      $
+      """x
+
+      check all str <- from_regex(regex) do
+        assert Regex.match?(regex, str)
+      end
+    end
+
     common_regexes = [
       # Decimal numbers
       ~r/^-?\d*(\.\d+)?$/,
@@ -526,11 +681,27 @@ defmodule MoreStreamDataTest do
              |> Enum.all?(&(&1 == [1, 1]))
     end
 
+    test "raises on invalid min_length or max_length" do
+      assert_raise ArgumentError, fn -> sample([1, 2], min_length: -1) end
+      assert_raise ArgumentError, fn -> sample([1, 2], max_length: -1) end
+      assert_raise ArgumentError, fn -> sample([1, 2], min_length: 3, max_length: 5) end
+      assert_raise ArgumentError, fn -> sample([1, 2], min_length: 2, max_length: 1) end
+    end
+
     property "samples from list" do
       enum = Enum.map(1..1000, &to_string/1)
 
       check all samples <- MoreStreamData.sample(enum) do
-        Enum.all?(samples, &(&1 in enum))
+        assert Enum.all?(samples, &(&1 in enum))
+      end
+    end
+
+    property "clamps max_length greater than enum length" do
+      enum = [1, 2, 3]
+
+      check all samples <- MoreStreamData.sample(enum, max_length: 10) do
+        assert length(samples) <= 3
+        assert Enum.all?(samples, &(&1 in enum))
       end
     end
   end
