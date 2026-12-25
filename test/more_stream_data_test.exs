@@ -401,10 +401,19 @@ defmodule MoreStreamDataTest do
       end
     end
 
-    property "bounded duration never pairs non-zero microseconds with precision 0" do
+    property "bounded duration never pairs non-zero microseconds with lossy precision" do
       check all dur <- duration(min: [second: 1], max: [second: 2]) do
         {us, precision} = dur.microsecond
         refute us != 0 and precision == 0
+      end
+
+      check all dur <-
+                  duration(
+                    min: [second: 1, microsecond: {100_000, 1}],
+                    max: [second: 2, microsecond: {200_000, 1}]
+                  ) do
+        {us, precision} = dur.microsecond
+        assert precision == 6 or rem(us, Integer.pow(10, 6 - precision)) == 0
       end
     end
 
@@ -629,6 +638,20 @@ defmodule MoreStreamDataTest do
       for max_len <- [256, 260], email <- Enum.take(email(max_length: max_len), 10) do
         assert String.length(email) <= max_len
         assert String.contains?(email, "@")
+      end
+    end
+
+    test "falls back to default domains on domains: nil and raises on invalid :domains" do
+      for addr <- Enum.take(email(domains: nil), 10) do
+        assert String.contains?(addr, "@")
+      end
+
+      assert_raise ArgumentError, ~r/:domains must be a StreamData generator/, fn ->
+        email(domains: ["example.com"])
+      end
+
+      assert_raise ArgumentError, ~r/:domains must be a StreamData generator/, fn ->
+        email(domains: :invalid)
       end
     end
   end

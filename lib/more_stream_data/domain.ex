@@ -1,8 +1,6 @@
 defmodule MoreStreamData.Domain do
   @moduledoc false
 
-  alias MoreStreamData.Utils
-
   @letter_chars [?a..?z, ?A..?Z]
   @alnum_chars [?a..?z, ?A..?Z, ?0..?9]
   @label_middle_chars [?a..?z, ?A..?Z, ?0..?9, ?-]
@@ -1311,7 +1309,17 @@ defmodule MoreStreamData.Domain do
     |> min(@max_tld_len)
     |> tlds_up_to()
     |> StreamData.member_of()
-    |> Utils.recase()
+    |> recase_ascii()
+  end
+
+  defp recase_ascii(tld_gen) do
+    StreamData.bind(tld_gen, fn tld ->
+      tld
+      |> :binary.bin_to_list()
+      |> Enum.map(&StreamData.member_of([&1, &1 + 32]))
+      |> StreamData.fixed_list()
+      |> StreamData.map(&List.to_string/1)
+    end)
   end
 
   @spec label_gen(pos_integer()) :: StreamData.t(String.t())

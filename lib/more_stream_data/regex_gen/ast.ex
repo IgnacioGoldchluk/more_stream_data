@@ -89,14 +89,12 @@ defmodule MoreStreamData.RegexGen.AST do
   end
 
   defp normalize({:concat, _} = node) do
-    parts =
-      node
-      |> flatten_concat([])
-      |> Enum.map(&normalize/1)
-      |> Enum.reject(&(&1 == :empty))
-      |> collapse_adjacent_literals()
-
-    case parts do
+    node
+    |> flatten_concat([])
+    |> Enum.map(&normalize/1)
+    |> Enum.reject(&(&1 == :empty))
+    |> collapse_adjacent_literals()
+    |> case do
       [] -> :empty
       [single] -> single
       many -> {:concat, many}
@@ -104,12 +102,10 @@ defmodule MoreStreamData.RegexGen.AST do
   end
 
   defp normalize({:union, _} = node) do
-    branches =
-      node
-      |> flatten_union([])
-      |> Enum.map(&normalize/1)
-
-    case branches do
+    node
+    |> flatten_union([])
+    |> Enum.map(&normalize/1)
+    |> case do
       [single] -> single
       many -> {:union, many}
     end
@@ -123,20 +119,13 @@ defmodule MoreStreamData.RegexGen.AST do
 
   defp normalize(other), do: other
 
-  defp flatten_concat({:concat, {left, right}}, acc) do
-    flatten_concat(left, flatten_concat(right, acc))
-  end
-
+  defp flatten_concat({:concat, {l, r}}, acc), do: flatten_concat(l, flatten_concat(r, acc))
   defp flatten_concat(node, acc), do: [node | acc]
 
-  defp flatten_union({:union, {left, right}}, acc) do
-    flatten_union(left, flatten_union(right, acc))
-  end
-
+  defp flatten_union({:union, {l, r}}, acc), do: flatten_union(l, flatten_union(r, acc))
   defp flatten_union(node, acc), do: [node | acc]
 
   defp collapse_adjacent_literals(parts), do: collapse_adjacent_literals(parts, [])
-
   defp collapse_adjacent_literals([], acc), do: Enum.reverse(acc)
 
   defp collapse_adjacent_literals([{:literal, r} | rest], [{:literal, l} | acc_tail]) do

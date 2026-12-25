@@ -137,10 +137,7 @@ defmodule MoreStreamData do
   def ip_address(opts \\ []) when is_list(opts) do
     case {opts[:version], opts[:network]} do
       {v, nil} when v in [4, 6] ->
-        StreamData.one_of([
-          ip_from_version(v),
-          special_range_gen(v)
-        ])
+        StreamData.one_of([ip_from_version(v), special_range_gen(v)])
 
       {nil, ip_range} when is_binary(ip_range) ->
         ip_from_range(ip_range)
@@ -542,23 +539,12 @@ defmodule MoreStreamData do
     max = normalize_inf_bound(opts[:max], :max)
 
     case {min, max} do
-      {:only_pos_inf, _} ->
-        if opts[:allow_infinity?] == false, do: nil, else: inf()
-
-      {_, :only_neg_inf} ->
-        if opts[:allow_infinity?] == false, do: nil, else: neg_inf()
-
-      {nil, nil} ->
-        unbounded_decimal_gen(precision)
-
-      {min, nil} ->
-        lower_bounded_decimal_gen(min, precision)
-
-      {nil, max} ->
-        upper_bounded_decimal_gen(max, precision)
-
-      {min, max} ->
-        bounded_decimal_gen(min, max, precision)
+      {:only_pos_inf, _} -> if opts[:allow_infinity?] == false, do: nil, else: inf()
+      {_, :only_neg_inf} -> if opts[:allow_infinity?] == false, do: nil, else: neg_inf()
+      {nil, nil} -> unbounded_decimal_gen(precision)
+      {min, nil} -> lower_bounded_decimal_gen(min, precision)
+      {nil, max} -> upper_bounded_decimal_gen(max, precision)
+      {min, max} -> bounded_decimal_gen(min, max, precision)
     end
   end
 
@@ -770,8 +756,7 @@ defmodule MoreStreamData do
   defp decimal_from_scaled(val, exp) when val < 0, do: Decimal.new(-1, -val, exp)
   defp decimal_from_scaled(val, exp), do: Decimal.new(1, val, exp)
 
-  defp pow10(0), do: 1
-  defp pow10(n) when n > 0, do: Integer.pow(10, n)
+  defp pow10(n) when n >= 0, do: 10 ** n
 
   # Otherwise the generated numbers are too large for practical applications
   defp adjust_exp(exp) when exp <= 0, do: exp
@@ -879,7 +864,7 @@ defmodule MoreStreamData do
       |> StreamData.map(fn {target_us, duration} ->
         target_seconds = div(target_us, 1_000_000)
         rem_us = rem(target_us, 1_000_000)
-        effective_precision = if(rem_us != 0 and precision == 0, do: 6, else: precision)
+        effective_precision = effective_microsecond_precision(rem_us, precision)
         normalized = normalize(duration)
 
         duration
@@ -889,7 +874,12 @@ defmodule MoreStreamData do
     end
   end
 
-  defp total_us(nil), do: nil
+  defp effective_microsecond_precision(0, precision), do: precision
+  defp effective_microsecond_precision(_rem_us, 6), do: 6
+
+  defp effective_microsecond_precision(rem_us, precision) do
+    if rem(rem_us, pow10(6 - precision)) == 0, do: precision, else: 6
+  end
 
   defp total_us(%{second: s, microsecond: {us, _prec}}), do: s * 1_000_000 + us
   defp total_us(%{second: s}), do: s * 1_000_000
@@ -984,7 +974,9 @@ defmodule MoreStreamData do
   - `:character_set` - (`:printable | :all`) if set to `:printable` only
   printable characters are generated, otherwise every character in the ASCII extended
   range 0-255 can be generated. Defaults to `:all`
-  - `:max_length` - (`t:pos_integer/0`) the maximum string length.
+  - `:max_length` - (`t:pos_integer/0`) the maximum string length. Minimum length
+  validation counts regex codepoints while generated outputs are bounded by `String.length/1`
+  (grapheme count).
 
   Keep in mind that passing `:max_length` might cause the function to raise. The option
   is simply a "hint" to improve the generation of new values. For example,
@@ -1130,9 +1122,15 @@ defmodule MoreStreamData do
       raise ArgumentError, ":max_length must be >= 6, got: #{inspect(max_length)}"
     end
 
-    case Keyword.fetch(opts, :domains) do
-      {:ok, domains_gen} -> email_with_custom_domains(domains_gen, max_length)
-      :error -> email_with_default_domains(max_length)
+    case Keyword.get(opts, :domains) do
+      nil ->
+        email_with_default_domains(max_length)
+
+      %StreamData{} = domains_gen ->
+        email_with_custom_domains(domains_gen, max_length)
+
+      invalid ->
+        raise ArgumentError, ":domains must be a StreamData generator, got: #{inspect(invalid)}"
     end
   end
 

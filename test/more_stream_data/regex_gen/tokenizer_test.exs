@@ -531,6 +531,88 @@ defmodule MoreStreamData.RegexGen.TokenizerTest do
                {:literal, ?+}
              ])
     end
+
+    test "\\Q...\\E and stray \\E work inside and outside character classes" do
+      assert matches_tokens(~r/^a\Eb$/, [
+               :line_start,
+               :concat,
+               {:literal, ?a},
+               :concat,
+               {:literal, ?b},
+               :concat,
+               :line_end
+             ])
+
+      assert matches_tokens(~r/[a\Eb]/, [
+               {:character_class, :positive, [{:literal, ?a}, {:literal, ?b}]}
+             ])
+
+      assert matches_tokens(~r/[\Qa\E-z]/, [
+               {:character_class, :positive, [{:range, {?a, ?z}}]}
+             ])
+
+      assert matches_tokens(~r/[a-\Qz\E]/, [
+               {:character_class, :positive, [{:range, {?a, ?z}}]}
+             ])
+
+      assert matches_tokens(~r/[\Qab\E-z]/, [
+               {:character_class, :positive, [{:literal, ?a}, {:range, {?b, ?z}}]}
+             ])
+
+      assert matches_tokens(~r/[a-\Qxy\E]/, [
+               {:character_class, :positive, [{:range, {?a, ?x}}, {:literal, ?y}]}
+             ])
+
+      assert matches_tokens(~r/[\Qa-\Ez]/, [
+               {:character_class, :positive, [{:literal, ?a}, {:literal, ?-}, {:literal, ?z}]}
+             ])
+
+      assert matches_tokens(~r/[a\Q-z\E]/, [
+               {:character_class, :positive, [{:literal, ?a}, {:literal, ?-}, {:literal, ?z}]}
+             ])
+
+      assert matches_tokens(~r/[a-\Q\Ez]/, [
+               {:character_class, :positive, [{:range, {?a, ?z}}]}
+             ])
+
+      assert matches_tokens(~r/[\Q\E]]/, [
+               {:character_class, :positive, [{:literal, ?]}]}
+             ])
+
+      assert matches_tokens(~r/[^\Q\E]a]/, [
+               {:character_class, :negative, [{:literal, ?]}, {:literal, ?a}]}
+             ])
+
+      assert matches_tokens(~r/[\E]a]/, [
+               {:character_class, :positive, [{:literal, ?]}, {:literal, ?a}]}
+             ])
+    end
+
+    test "[\\b] inside character class is backspace and non-zero octal escapes are tokenized" do
+      assert matches_tokens(~r/[\b]/, [{:character_class, :positive, [{:literal, ?\b}]}])
+
+      assert matches_tokens(~r/[\b-\n]/, [
+               {:character_class, :positive, [{:range, {?\b, ?\n}}]}
+             ])
+
+      assert matches_tokens(~r/[\101\7\1-\5]/, [
+               {:character_class, :positive, [{:literal, ?A}, {:literal, 7}, {:range, {1, 5}}]}
+             ])
+
+      assert matches_tokens(~r/\100\12/, [
+               {:literal, ?@},
+               :concat,
+               {:literal, ?\n}
+             ])
+
+      assert matches_tokens(~r/(a)\10/, [
+               :lparen,
+               {:literal, ?a},
+               :rparen,
+               :concat,
+               {:literal, 8}
+             ])
+    end
   end
 
   describe "character ranges" do
@@ -663,6 +745,21 @@ defmodule MoreStreamData.RegexGen.TokenizerTest do
       assert matches_tokens(~r/(?![)])a/, [
                {:non_token, :negative_lookahead},
                {:literal, ?a}
+             ])
+
+      assert matches_tokens(~r/(?![]a)b])c/, [
+               {:non_token, :negative_lookahead},
+               {:literal, ?c}
+             ])
+
+      assert matches_tokens(~r/(?![[:alpha:])])1/, [
+               {:non_token, :negative_lookahead},
+               {:literal, ?1}
+             ])
+
+      assert matches_tokens(~r/(?!a\Q)\Eb)c/, [
+               {:non_token, :negative_lookahead},
+               {:literal, ?c}
              ])
     end
 
@@ -808,6 +905,37 @@ defmodule MoreStreamData.RegexGen.TokenizerTest do
              ])
 
       assert matches_tokens(~r/(?>a\|b)/, [
+               :lparen,
+               {:literal, ?a},
+               :concat,
+               {:literal, ?|},
+               :concat,
+               {:literal, ?b},
+               :rparen
+             ])
+
+      assert matches_tokens(~r/(?>[]a|b])/, [
+               :lparen,
+               {:character_class, :positive,
+                [{:literal, ?]}, {:literal, ?a}, {:literal, ?|}, {:literal, ?b}]},
+               :rparen
+             ])
+
+      assert matches_tokens(~r/(?>[^]a|b])/, [
+               :lparen,
+               {:character_class, :negative,
+                [{:literal, ?]}, {:literal, ?a}, {:literal, ?|}, {:literal, ?b}]},
+               :rparen
+             ])
+
+      assert matches_tokens(~r/(?>[[:alpha:]|])/, [
+               :lparen,
+               {:character_class, :positive,
+                [{:range, {?A, ?Z}}, {:range, {?a, ?z}}, {:literal, ?|}]},
+               :rparen
+             ])
+
+      assert matches_tokens(~r/(?>a\Q|\Eb)/, [
                :lparen,
                {:literal, ?a},
                :concat,

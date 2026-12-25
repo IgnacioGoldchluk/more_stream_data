@@ -61,12 +61,12 @@ defmodule MoreStreamData.RegexGen.StrategyTest do
       end
     end
 
-    property "respects max_length with multiline anchors" do
-      pattern = ~r/^abc$/m
-
-      check all str <- Strategy.from_regex(pattern, max_length: 8, character_set: :printable) do
-        assert String.length(str) <= 8
-        assert Regex.match?(pattern, str)
+    property "respects max_length with multiline and unanchored patterns" do
+      for pattern <- [~r/^abc$/m, ~r/^abc/m, ~r/abc$/m, ~r/abc/] do
+        check all str <- Strategy.from_regex(pattern, max_length: 6, character_set: :printable) do
+          assert String.length(str) <= 6
+          assert Regex.match?(pattern, str)
+        end
       end
     end
 
@@ -102,6 +102,47 @@ defmodule MoreStreamData.RegexGen.StrategyTest do
         for str <- Enum.take(Strategy.from_regex(pattern, character_set: :printable), 10) do
           assert Regex.match?(pattern, str)
         end
+      end
+    end
+
+    test "empty negated POSIX siblings, \\Q...\\E class edges, [\\b], octal escapes, and group scanners match PCRE" do
+      patterns = [
+        ~r/^[[:^ascii:]a]$/,
+        ~r/^[[:^ascii:][:digit:]]$/,
+        ~r/^[\Qa\E-z]$/,
+        ~r/^[a-\Qz\E]$/,
+        ~r/^[\Qab\E-z]$/,
+        ~r/^[a-\Qxy\E]$/,
+        ~r/^[\Qa-\Ez]$/,
+        ~r/^[a\Q-z\E]$/,
+        ~r/^[a-\Q\Ez]$/,
+        ~r/^[\Q\E]]$/,
+        ~r/^[^\Q\E]a]$/,
+        ~r/^[\E]a]$/,
+        ~r/^[a\Eb]$/,
+        ~r/^a\Eb$/,
+        ~r/^[\b]$/,
+        ~r/^\100$/,
+        ~r/^[\101]$/,
+        ~r/^(a)\10$/,
+        ~r/(?![]a)b])c/,
+        ~r/(?![[:alpha:])])1/,
+        ~r/(?!a\Q)\Eb)c/,
+        ~r/(?>[]a|b])/,
+        ~r/(?>[^]a|b])/,
+        ~r/(?>[[:alpha:]|])/,
+        ~r/(?>a\Q|\Eb)/
+      ]
+
+      for pattern <- patterns do
+        for str <- Enum.take(Strategy.from_regex(pattern, character_set: :printable), 15) do
+          assert Regex.match?(pattern, str),
+                 "Expected #{inspect(str)} to match #{inspect(pattern)}"
+        end
+      end
+
+      assert_raise ArgumentError, "negative character class matches no characters", fn ->
+        Strategy.from_regex(~r/^[[:^ascii:]]$/, [])
       end
     end
   end
@@ -468,8 +509,16 @@ defmodule MoreStreamData.RegexGen.StrategyTest do
     test "preserves POSIX classes and \\Q...\\E quoted literals in extended mode" do
       assert Strategy.remove_extended("^[[:alpha:] #]$") == "^[[:alpha:] #]$"
       assert Strategy.remove_extended("^\\Q a # b \\E$") == "^\\Q a # b \\E$"
+      assert Strategy.remove_extended("^[\\Q\\E] #]$") == "^[\\Q\\E] #]$"
+      assert Strategy.remove_extended("^[\\E] #]$") == "^[\\E] #]$"
 
-      for pattern <- [~r/^[[:alpha:] #]$/x, ~r/^\Q a # b \E$/x] do
+      for pattern <- [
+            ~r/^[[:alpha:] #]$/x,
+            ~r/^\Q a # b \E$/x,
+            ~r/^[\Q\E] #]$/x,
+            ~r/^[\E] #]$/x,
+            ~r/^[^\Q\E] #]$/x
+          ] do
         for str <- Enum.take(Strategy.from_regex(pattern, []), 10) do
           assert Regex.match?(pattern, str)
         end

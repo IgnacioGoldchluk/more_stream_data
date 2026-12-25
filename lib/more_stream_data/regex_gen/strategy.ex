@@ -101,8 +101,7 @@ defmodule MoreStreamData.RegexGen.Strategy do
   end
 
   defp parse_opts(regex, opts) do
-    default = [character_set: :all]
-    default |> Keyword.merge(opts) |> Keyword.put(:regex_opts, Regex.opts(regex))
+    [character_set: :all] |> Keyword.merge(opts) |> Keyword.put(:regex_opts, Regex.opts(regex))
   end
 
   defp from_ast(:empty, _opts, _budget), do: StreamData.constant([])
@@ -184,20 +183,36 @@ defmodule MoreStreamData.RegexGen.Strategy do
   end
 
   defp from_ast({:character_class, :positive, set}, opts, _) do
-    set |> Enum.map(&from_ast(&1, opts, nil)) |> StreamData.one_of()
+    gens =
+      Enum.flat_map(set, fn
+        {:character_class, :negative, inner_set} ->
+          allowed = negative_class_allowed(inner_set, opts)
+
+          if MapSet.size(allowed) == 0 do
+            []
+          else
+            [allowed |> Enum.sort() |> StreamData.member_of()]
+          end
+
+        item ->
+          [from_ast(item, opts, nil)]
+      end)
+
+    case gens do
+      [] -> raise ArgumentError, "negative character class matches no characters"
+      [single] -> single
+      many -> StreamData.one_of(many)
+    end
   end
 
   defp from_ast({:character_class, :negative, set}, opts, _) do
-    base = all_values(opts[:character_set])
-    caseless? = :caseless in opts[:regex_opts]
-    excluded = all_values(set, base, caseless?)
-    allowed = MapSet.difference(base, excluded)
+    allowed = negative_class_allowed(set, opts)
 
     if MapSet.size(allowed) == 0 do
       raise ArgumentError, "negative character class matches no characters"
     end
 
-    StreamData.member_of(allowed)
+    allowed |> Enum.sort() |> StreamData.member_of()
   end
 
   defp from_ast({:quantifier, quantifier, _greedy_lazy, expression}, opts, nil) do
@@ -230,6 +245,13 @@ defmodule MoreStreamData.RegexGen.Strategy do
   defp from_ast(delimiter, _, _)
        when delimiter in [:line_start, :line_end, :string_start, :string_end] do
     StreamData.constant(delimiter)
+  end
+
+  defp negative_class_allowed(set, opts) do
+    base = all_values(opts[:character_set])
+    caseless? = :caseless in opts[:regex_opts]
+    excluded = all_values(set, base, caseless?)
+    MapSet.difference(base, excluded)
   end
 
   defp list_opts(:star), do: []
@@ -330,9 +352,7 @@ defmodule MoreStreamData.RegexGen.Strategy do
 
   defp generated_length(val) when is_integer(val), do: 1
   defp generated_length(val) when is_atom(val), do: 0
-
-  defp generated_length(list) when is_list(list),
-    do: Enum.reduce(list, 0, &(generated_length(&1) + &2))
+  defp generated_length(l) when is_list(l), do: Enum.reduce(l, 0, &(generated_length(&1) + &2))
 
   defp non_digit_chars(:all), do: @non_digit_all
   defp non_digit_chars(:printable), do: @non_digit_printable
@@ -382,12 +402,8 @@ defmodule MoreStreamData.RegexGen.Strategy do
     do: low..high |> MapSet.new() |> expand_caseless()
 
   defp all_values({:range, {low, high}}, _base, false), do: MapSet.new(low..high)
-
-  defp all_values({:literal, val}, _base, true),
-    do: [val] |> MapSet.new() |> expand_caseless()
-
+  defp all_values({:literal, val}, _base, true), do: [val] |> MapSet.new() |> expand_caseless()
   defp all_values({:literal, val}, _base, false), do: MapSet.new([val])
-
   defp all_values(:printable), do: @printable_ascii_set
   defp all_values(:all), do: @all_ascii_set
 
@@ -473,39 +489,15 @@ defmodule MoreStreamData.RegexGen.Strategy do
           |> StreamData.bind(fn chars_to_prepend ->
             chars_to_append = max(0, left_to_gen - chars_to_prepend)
 
-            to_prepend =
-              if(chars_to_prepend == 0,
-                do: StreamData.constant(""),
-                else: to_prepend(metadata, opts)
-              )
-
-            to_append =
-              if(chars_to_append == 0,
-                do: StreamData.constant(""),
-                else: to_append(metadata, opts)
-              )
-
-            StreamData.tuple({to_prepend, to_append})
-            |> StreamData.map(fn {prefix, suffix} ->
-              Enum.join([
-                # Keep at most chars_to_prepend from the end without dropping short prefixes
-                slice_prefix(prefix, chars_to_prepend),
-                string,
-                # Keep at most chars_to_append from the beginning
-                # This is because we have to respect line breaks, so the newlines
-                # next to the string are the last thing to be removed
-                suffix |> String.slice(0, chars_to_append)
-              ])
-            end)
+            StreamData.tuple({
+              to_prepend_bounded(metadata, opts, chars_to_prepend),
+              to_append_bounded(metadata, opts, chars_to_append)
+            })
+            |> StreamData.map(fn {prefix, suffix} -> prefix <> string <> suffix end)
           end)
         end
       end)
     end
-  end
-
-  defp slice_prefix(prefix, chars_to_prepend) do
-    take = min(chars_to_prepend, String.length(prefix))
-    if(take == 0, do: "", else: String.slice(prefix, -take, take))
   end
 
   # Prepend cases
@@ -524,6 +516,21 @@ defmodule MoreStreamData.RegexGen.Strategy do
 
   defp to_prepend(%Metadata{}, opts), do: ascii_string(opts[:character_set])
 
+  defp to_prepend_bounded(%Metadata{anchor_start?: true}, _opts, _max),
+    do: StreamData.constant("")
+
+  defp to_prepend_bounded(_metadata, _opts, 0), do: StreamData.constant("")
+
+  defp to_prepend_bounded(%Metadata{line_start?: true}, opts, max) do
+    StreamData.one_of([
+      StreamData.constant(""),
+      ascii_string(opts[:character_set], max_length: max - 1) |> StreamData.map(&(&1 <> "\n"))
+    ])
+  end
+
+  defp to_prepend_bounded(%Metadata{}, opts, max),
+    do: ascii_string(opts[:character_set], max_length: max)
+
   # Same case as prepend
   defp to_append(%Metadata{anchor_end?: true}, _), do: StreamData.constant("")
 
@@ -536,6 +543,19 @@ defmodule MoreStreamData.RegexGen.Strategy do
   end
 
   defp to_append(%Metadata{}, opts), do: ascii_string(opts[:character_set])
+
+  defp to_append_bounded(%Metadata{anchor_end?: true}, _opts, _max), do: StreamData.constant("")
+  defp to_append_bounded(_metadata, _opts, 0), do: StreamData.constant("")
+
+  defp to_append_bounded(%Metadata{line_end?: true}, opts, max) do
+    StreamData.one_of([
+      StreamData.constant(""),
+      ascii_string(opts[:character_set], max_length: max - 1) |> StreamData.map(&("\n" <> &1))
+    ])
+  end
+
+  defp to_append_bounded(%Metadata{}, opts, max),
+    do: ascii_string(opts[:character_set], max_length: max)
 
   def remove_extended(pattern) when is_binary(pattern) do
     pattern |> strip_ext(:normal, []) |> IO.iodata_to_binary()
@@ -553,17 +573,18 @@ defmodule MoreStreamData.RegexGen.Strategy do
   end
 
   # Line comment #...\n — discard until newline
-  defp strip_ext(<<?\n, rest::binary>>, :comment, acc) do
-    strip_ext(rest, :normal, acc)
-  end
+  defp strip_ext(<<?\n, rest::binary>>, :comment, acc), do: strip_ext(rest, :normal, acc)
+  defp strip_ext(<<_, rest::binary>>, :comment, acc), do: strip_ext(rest, :comment, acc)
 
-  defp strip_ext(<<_, rest::binary>>, :comment, acc) do
-    strip_ext(rest, :comment, acc)
-  end
-
-  # Quoted literal \Q...\E — keep everything verbatim until \E
+  # Quoted literal \Q...\E — keep everything verbatim until \E.
+  # If a character is emitted while in {:quoted, :class_start}, upgrade return state to :class
+  # so that only an empty \Q\E preserves leading ']' semantics.
   defp strip_ext(<<?\\, ?E, rest::binary>>, {:quoted, return_state}, acc) do
     strip_ext(rest, return_state, [?E, ?\\ | acc])
+  end
+
+  defp strip_ext(<<chr, rest::binary>>, {:quoted, :class_start}, acc) do
+    strip_ext(rest, {:quoted, :class}, [chr | acc])
   end
 
   defp strip_ext(<<chr, rest::binary>>, {:quoted, return_state}, acc) do
@@ -571,30 +592,35 @@ defmodule MoreStreamData.RegexGen.Strategy do
   end
 
   # Inside character class [...] — keep everything verbatim (including #, \n, whitespace)
-  # Handle \Q...\E, POSIX classes [:...:], and escaped characters like \] and \\
-  defp strip_ext(<<?\\, ?Q, rest::binary>>, :class, acc) do
-    strip_ext(rest, {:quoted, :class}, [?Q, ?\\ | acc])
+  # Handle \Q...\E, stray \E, leading ']', POSIX classes [:...:], and escaped characters like \] and \\
+  defp strip_ext(<<?\\, ?Q, rest::binary>>, state, acc) when state in [:class_start, :class] do
+    strip_ext(rest, {:quoted, state}, [?Q, ?\\ | acc])
   end
 
-  defp strip_ext(<<?\\, chr, rest::binary>>, :class, acc) do
+  defp strip_ext(<<?\\, ?E, rest::binary>>, :class_start, acc) do
+    strip_ext(rest, :class_start, [?E, ?\\ | acc])
+  end
+
+  defp strip_ext(<<?\\, chr, rest::binary>>, state, acc) when state in [:class_start, :class] do
     strip_ext(rest, :class, [chr, ?\\ | acc])
   end
 
-  defp strip_ext(<<?[, ?:, rest::binary>>, :class, acc) do
+  defp strip_ext(<<?[, ?:, rest::binary>>, state, acc) when state in [:class_start, :class] do
     case consume_ext_posix(rest, [?:, ?[]) do
-      {:ok, posix_acc, remaining} ->
-        strip_ext(remaining, :class, posix_acc ++ acc)
-
-      :error ->
-        strip_ext(rest, :class, [?:, ?[ | acc])
+      {:ok, posix_acc, remaining} -> strip_ext(remaining, :class, posix_acc ++ acc)
+      :error -> strip_ext(rest, :class, [?:, ?[ | acc])
     end
+  end
+
+  defp strip_ext(<<?], rest::binary>>, :class_start, acc) do
+    strip_ext(rest, :class, [?] | acc])
   end
 
   defp strip_ext(<<?], rest::binary>>, :class, acc) do
     strip_ext(rest, :normal, [?] | acc])
   end
 
-  defp strip_ext(<<chr, rest::binary>>, :class, acc) do
+  defp strip_ext(<<chr, rest::binary>>, state, acc) when state in [:class_start, :class] do
     strip_ext(rest, :class, [chr | acc])
   end
 
@@ -623,17 +649,13 @@ defmodule MoreStreamData.RegexGen.Strategy do
     strip_ext(rest, :inline_comment, ["(?#" | acc])
   end
 
-  # Enter character class (handle leading ']' right after '[' or '[^')
-  defp strip_ext("[^]" <> rest, :normal, acc) do
-    strip_ext(rest, :class, ["[^]" | acc])
-  end
-
-  defp strip_ext("[]" <> rest, :normal, acc) do
-    strip_ext(rest, :class, ["[]" | acc])
+  # Enter character class in :class_start state (leading ']' or empty \Q\E before ']' stays inside)
+  defp strip_ext("[^" <> rest, :normal, acc) do
+    strip_ext(rest, :class_start, ["[^" | acc])
   end
 
   defp strip_ext(<<?[, rest::binary>>, :normal, acc) do
-    strip_ext(rest, :class, [?[ | acc])
+    strip_ext(rest, :class_start, [?[ | acc])
   end
 
   # Comment, ignore until newline
@@ -647,9 +669,7 @@ defmodule MoreStreamData.RegexGen.Strategy do
   end
 
   # Anything else is kept
-  defp strip_ext(<<chr, rest::binary>>, :normal, acc) do
-    strip_ext(rest, :normal, [chr | acc])
-  end
+  defp strip_ext(<<chr, rest::binary>>, :normal, acc), do: strip_ext(rest, :normal, [chr | acc])
 
   defp consume_ext_posix(<<?^, rest::binary>>, acc),
     do: consume_ext_posix_name(rest, [?^ | acc], 0)
@@ -666,8 +686,9 @@ defmodule MoreStreamData.RegexGen.Strategy do
 
   defp consume_ext_posix_name(_rest, _acc, _len), do: :error
 
-  defp ascii_string(:all), do: StreamData.string(@extended_ascii)
-  defp ascii_string(:printable), do: StreamData.string(@extended_ascii_printable)
+  defp ascii_string(charset, opts \\ [])
+  defp ascii_string(:all, opts), do: StreamData.string(@extended_ascii, opts)
+  defp ascii_string(:printable, opts), do: StreamData.string(@extended_ascii_printable, opts)
 
   defp ascii_codepoint(:all), do: StreamData.integer(0..255)
   defp ascii_codepoint(:printable), do: StreamData.member_of(@extended_ascii_printable)
@@ -686,12 +707,7 @@ defmodule MoreStreamData.RegexGen.Strategy do
   end
 
   defp split_tokens(tokens) when is_list(tokens) do
-    {non_tokens, tokens} =
-      Enum.split_with(tokens, fn
-        {:non_token, _} -> true
-        _ -> false
-      end)
-
+    {non_tokens, tokens} = Enum.split_with(tokens, &match?({:non_token, _}, &1))
     {Enum.map(non_tokens, fn {:non_token, val} -> val end), tokens}
   end
 

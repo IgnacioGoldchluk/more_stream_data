@@ -92,157 +92,171 @@ defmodule MoreStreamData.RegexGen.Tokenizer do
   Tokenizes a regular expression.
   """
   @spec tokenize(String.t()) :: tokenized()
-  def tokenize(pattern) when is_binary(pattern), do: tokenize(to_codepoints(pattern), [])
+  def tokenize(pattern) when is_binary(pattern) do
+    codepoints = to_codepoints(pattern)
+    capture_groups = count_capture_groups(codepoints)
+    tokenize(codepoints, [], capture_groups)
+  end
 
   # Base case, finished parsing
-  defp tokenize([], []), do: []
-  defp tokenize([], acc), do: acc |> Enum.reverse() |> add_empty() |> add_concat()
+  defp tokenize([], [], _captures), do: []
+  defp tokenize([], acc, _captures), do: acc |> Enum.reverse() |> add_empty() |> add_concat()
 
   # Line and string delimiters
-  defp tokenize([?\\, ?A | rest], acc), do: tokenize(rest, [:string_start | acc])
-  defp tokenize([?^ | rest], acc), do: tokenize(rest, [:line_start | acc])
-  defp tokenize([?$ | rest], acc), do: tokenize(rest, [:line_end | acc])
-  defp tokenize([?\\, ?z | rest], acc), do: tokenize(rest, [:string_end | acc])
+  defp tokenize([?\\, ?A | rest], acc, c), do: tokenize(rest, [:string_start | acc], c)
+  defp tokenize([?^ | rest], acc, c), do: tokenize(rest, [:line_start | acc], c)
+  defp tokenize([?$ | rest], acc, c), do: tokenize(rest, [:line_end | acc], c)
+  defp tokenize([?\\, ?z | rest], acc, c), do: tokenize(rest, [:string_end | acc], c)
 
   # Parentheses
   # First check for unsupported cases or cases that we'll drop
-  defp tokenize([?(, ??, ?= | _rest], _) do
+  defp tokenize([?(, ??, ?= | _rest], _, _c) do
     raise UnsupportedToken, token: <<?(, ??, ?=>>
   end
 
-  defp tokenize([?(, ??, ?<, ?= | _rest], _) do
+  defp tokenize([?(, ??, ?<, ?= | _rest], _, _c) do
     raise UnsupportedToken, token: <<?(, ??, ?<, ?=>>
   end
 
   # Negative lookahead, ignore and pray
-  defp tokenize([?(, ??, ?! | rest], acc) do
-    tokenize(discard_zero_width_assertion(rest), [{:non_token, :negative_lookahead} | acc])
+  defp tokenize([?(, ??, ?! | rest], acc, c) do
+    tokenize(discard_zero_width_assertion(rest), [{:non_token, :negative_lookahead} | acc], c)
   end
 
   # Negative lookbehind, ignore and pray too
-  defp tokenize([?(, ??, ?<, ?! | rest], acc) do
-    tokenize(discard_zero_width_assertion(rest), [{:non_token, :negative_lookbehind} | acc])
+  defp tokenize([?(, ??, ?<, ?! | rest], acc, c) do
+    tokenize(discard_zero_width_assertion(rest), [{:non_token, :negative_lookbehind} | acc], c)
   end
 
-  defp tokenize([?(, ??, ?> | rest], acc) do
+  defp tokenize([?(, ??, ?> | rest], acc, c) do
     Logger.warning("atomic group found, values will be generated from the first pattern option")
-    tokenize(atomic_group(rest, ~c"("), acc)
+    tokenize(atomic_group(rest, ~c"("), acc, c)
   end
 
   # Non-capture group. Keep the paren but ignore the fact that it's non-capturing
-  defp tokenize([?(, ??, ?: | rest], acc), do: tokenize(rest, [:lparen | acc])
+  defp tokenize([?(, ??, ?: | rest], acc, c), do: tokenize(rest, [:lparen | acc], c)
 
   # Python-style named capture group (?P<name>...)
-  defp tokenize([?(, ??, ?P, ?< | rest], acc) do
-    tokenize(discard_named_group(rest), [:lparen | acc])
+  defp tokenize([?(, ??, ?P, ?< | rest], acc, c) do
+    tokenize(discard_named_group(rest), [:lparen | acc], c)
   end
 
   # Python-style named backreference (?P=name)
-  defp tokenize([?(, ??, ?P, ?= | _rest], _) do
+  defp tokenize([?(, ??, ?P, ?= | _rest], _, _c) do
     raise UnsupportedToken, token: "(?P="
   end
 
-  defp tokenize([?(, ??, ?< | rest], acc) do
+  defp tokenize([?(, ??, ?< | rest], acc, c) do
     # Named capture group in the form of (?<name>...) remove everything between <>
-    tokenize(discard_named_group(rest), [:lparen | acc])
+    tokenize(discard_named_group(rest), [:lparen | acc], c)
   end
 
   # Inline comment in the form of (?# comment ). Discard it
-  defp tokenize([?(, ??, ?# | rest], acc), do: tokenize(discard_comment(rest), acc)
+  defp tokenize([?(, ??, ?# | rest], acc, c), do: tokenize(discard_comment(rest), acc, c)
 
   # Any other (?...) construct (inline modifiers like (?i), (?i:...), (?|...), (?R), etc.)
-  defp tokenize([?(, ?? | rest], _) do
+  defp tokenize([?(, ?? | rest], _, _c) do
     raise UnsupportedToken, token: extract_unsupported_group(rest)
   end
 
   # PCRE verbs / newline mode settings such as (*ANYCRLF), (*UTF), etc.
-  defp tokenize([?(, ?* | rest], _) do
+  defp tokenize([?(, ?* | rest], _, _c) do
     raise UnsupportedToken, token: extract_pcre_verb(rest)
   end
 
-  defp tokenize([?( | rest], acc), do: tokenize(rest, [:lparen | acc])
-  defp tokenize([?) | rest], acc), do: tokenize(rest, [:rparen | acc])
+  defp tokenize([?( | rest], acc, c), do: tokenize(rest, [:lparen | acc], c)
+  defp tokenize([?) | rest], acc, c), do: tokenize(rest, [:rparen | acc], c)
 
   # Special characters
-  defp tokenize([?. | rest], acc), do: tokenize(rest, [:any_character | acc])
-  defp tokenize([?| | rest], acc), do: tokenize(rest, [:union | acc])
+  defp tokenize([?. | rest], acc, c), do: tokenize(rest, [:any_character | acc], c)
+  defp tokenize([?| | rest], acc, c), do: tokenize(rest, [:union | acc], c)
 
-  # Reject \1, \2, ... \9 because it's not possible to represent via NFA.
-  # It still is possible to generate a regex that repeats its capturing
-  # pattern but too complex. Not going to support it for now
-  defp tokenize([?\\, d | _rest], _) when d in ?1..?9 do
-    raise UnsupportedToken, token: <<?\\, d>>
+  # Reject \1..\9 backreferences, while allowing multi-digit octal escapes like \100
+  # when the decimal value exceeds the number of capturing groups (per PCRE2 rules).
+  defp tokenize([?\\, d | rest], acc, captures) when d in ?1..?9 do
+    {digits, _after_digits} = take_digits([d | rest], [])
+
+    if length(digits) >= 2 and d in ?1..?7 and octal_digit?(hd(rest)) and
+         List.to_integer(digits) > captures do
+      {value, remaining} = consume_octal_up_to_three([d | rest])
+      tokenize(remaining, [{:literal, value} | acc], captures)
+    else
+      raise UnsupportedToken, token: <<?\\, d>>
+    end
   end
 
   # Same for backreference with name
-  defp tokenize([?\\, group | _rest], _) when group in [?k, ?g] do
+  defp tokenize([?\\, group | _rest], _, _c) when group in [?k, ?g] do
     raise UnsupportedToken, token: <<?\\, group>>
   end
 
   # Quantifiers
-  defp tokenize([q, ?? | rest], acc) when q in @quantifiers do
-    tokenize(rest, [to_quantifier(q, quantifier_mode_lazy()) | acc])
+  defp tokenize([q, ?? | rest], acc, c) when q in @quantifiers do
+    tokenize(rest, [to_quantifier(q, quantifier_mode_lazy()) | acc], c)
   end
 
-  defp tokenize([q, ?+ | rest], acc) when q in @quantifiers do
-    tokenize(rest, [to_quantifier(q, quantifier_mode_possessive()) | acc])
+  defp tokenize([q, ?+ | rest], acc, c) when q in @quantifiers do
+    tokenize(rest, [to_quantifier(q, quantifier_mode_possessive()) | acc], c)
   end
 
-  defp tokenize([q | rest], acc) when q in @quantifiers,
-    do: tokenize(rest, [to_quantifier(q) | acc])
+  defp tokenize([q | rest], acc, c) when q in @quantifiers,
+    do: tokenize(rest, [to_quantifier(q) | acc], c)
 
-  defp tokenize([?{ | rest], acc) do
+  defp tokenize([?{ | rest], acc, c) do
     case parse_repetition(rest) do
-      nil -> tokenize(rest, [literal(?{) | acc])
-      {token, remaining} -> tokenize(remaining, [token | acc])
+      nil -> tokenize(rest, [literal(?{) | acc], c)
+      {token, remaining} -> tokenize(remaining, [token | acc], c)
     end
   end
 
-  defp tokenize([?\\, seq | rest], acc) when seq in @meta_sequences do
-    tokenize(rest, [to_meta_sequence(seq) | acc])
+  defp tokenize([?\\, seq | rest], acc, c) when seq in @meta_sequences do
+    tokenize(rest, [to_meta_sequence(seq) | acc], c)
   end
 
-  defp tokenize([?\\, ?Q | rest], acc) do
+  defp tokenize([?\\, ?Q | rest], acc, c) do
     {quoted_tokens, remaining} = consume_quoted_literals(rest, [])
-    tokenize(remaining, quoted_tokens ++ acc)
+    tokenize(remaining, quoted_tokens ++ acc, c)
   end
 
-  defp tokenize([?\\, ?c, char | rest], acc) when char in 0x20..0x7E do
-    tokenize(rest, [{:literal, control_char(char)} | acc])
+  # Stray \E outside \Q...\E is a PCRE2 no-op
+  defp tokenize([?\\, ?E | rest], acc, c), do: tokenize(rest, acc, c)
+
+  defp tokenize([?\\, ?c, char | rest], acc, c) when char in 0x20..0x7E do
+    tokenize(rest, [{:literal, control_char(char)} | acc], c)
   end
 
-  defp tokenize([?\\, ?x, ?{ | rest], acc) do
+  defp tokenize([?\\, ?x, ?{ | rest], acc, c) do
     # Consume until we hit a `}` and convert to integer
     {hex_digits, rest} = consume_until_brace([], rest)
     value = if(hex_digits == "", do: 0, else: String.to_integer(hex_digits, 16))
-    tokenize(rest, [{:literal, value} | acc])
+    tokenize(rest, [{:literal, value} | acc], c)
   end
 
-  defp tokenize([?\\, ?x | rest], acc) do
+  defp tokenize([?\\, ?x | rest], acc, c) do
     {value, remaining} = consume_hex_up_to_two(rest)
-    tokenize(remaining, [{:literal, value} | acc])
+    tokenize(remaining, [{:literal, value} | acc], c)
   end
 
-  defp tokenize([?\\, ?o, ?{ | rest], acc) do
+  defp tokenize([?\\, ?o, ?{ | rest], acc, c) do
     {oct_digits, rest} = consume_until_brace([], rest)
     value = if(oct_digits == "", do: 0, else: String.to_integer(oct_digits, 8))
-    tokenize(rest, [{:literal, value} | acc])
+    tokenize(rest, [{:literal, value} | acc], c)
   end
 
-  defp tokenize([?\\, ?0 | rest], acc) do
+  defp tokenize([?\\, ?0 | rest], acc, c) do
     {value, remaining} = consume_octal_up_to_two(rest)
-    tokenize(remaining, [{:literal, value} | acc])
+    tokenize(remaining, [{:literal, value} | acc], c)
   end
 
-  defp tokenize([?\\, ?b | _rest], _acc) do
+  defp tokenize([?\\, ?b | _rest], _acc, _c) do
     raise UnsupportedToken, token: <<?\\, ?b>>
   end
 
-  defp tokenize([?\\, ?B | _rest], _acc) do
+  defp tokenize([?\\, ?B | _rest], _acc, _c) do
     raise UnsupportedToken, token: <<?\\, ?B>>
   end
 
-  defp tokenize([?\\, char | rest], acc) do
+  defp tokenize([?\\, char | rest], acc, c) do
     cond do
       Map.has_key?(@escaped_symbols, char) -> @escaped_symbols[char]
       char in @special_symbols -> char
@@ -250,55 +264,160 @@ defmodule MoreStreamData.RegexGen.Tokenizer do
     end
     |> case do
       nil -> raise UnsupportedToken, token: <<?\\, char::utf8>>
-      value -> tokenize(rest, [{:literal, value} | acc])
+      value -> tokenize(rest, [{:literal, value} | acc], c)
     end
   end
 
-  defp tokenize([?[, ?^ | rest], acc) do
+  defp tokenize([?[, ?^ | rest], acc, c) do
     {items, remaining} = character_class(rest)
-    tokenize(remaining, [{:character_class, :negative, items} | acc])
+    tokenize(remaining, [{:character_class, :negative, items} | acc], c)
   end
 
-  defp tokenize([?[ | rest], acc) do
+  defp tokenize([?[ | rest], acc, c) do
     {items, remaining} = character_class(rest)
-    tokenize(remaining, [{:character_class, :positive, items} | acc])
+    tokenize(remaining, [{:character_class, :positive, items} | acc], c)
   end
 
   # Nothing else matched, treat as literal
-  defp tokenize([char | rest], acc), do: tokenize(rest, [literal(char) | acc])
+  defp tokenize([char | rest], acc, c), do: tokenize(rest, [literal(char) | acc], c)
 
-  # We can have nested groups and character classes inside; keep track of
-  # nesting depth and class state until reaching the matching ')'
-  defp discard_zero_width_assertion(str, rparens_left \\ 0, in_class? \\ false)
-
-  defp discard_zero_width_assertion([?\\, _ | rest], rparens_left, in_class?) do
-    discard_zero_width_assertion(rest, rparens_left, in_class?)
+  # Shared scanner step for group-skipping helpers (atomic groups, lookarounds, capture counting).
+  # Handles \Q...\E quoting, character classes (including leading ']', POSIX [:...:], escapes),
+  # and inline (?#...) comments. Returns {:opaque, consumed_reversed, rest, next_state} for
+  # non-structural spans, or :normal_char when in :normal state on an unescaped char.
+  defp scan_step([?\\, ?E | rest], {:quoted, return_state}) do
+    {:opaque, [?E, ?\\], rest, return_state}
   end
 
-  defp discard_zero_width_assertion([?[ | rest], rparens_left, false) do
-    discard_zero_width_assertion(rest, rparens_left, true)
+  defp scan_step([c | rest], {:quoted, :class_start}) do
+    {:opaque, [c], rest, {:quoted, :class}}
   end
 
-  defp discard_zero_width_assertion([?] | rest], rparens_left, true) do
-    discard_zero_width_assertion(rest, rparens_left, false)
+  defp scan_step([c | rest], {:quoted, return_state}) do
+    {:opaque, [c], rest, {:quoted, return_state}}
   end
 
-  defp discard_zero_width_assertion([_ | rest], rparens_left, true) do
-    discard_zero_width_assertion(rest, rparens_left, true)
+  defp scan_step([?) | rest], :inline_comment) do
+    {:opaque, [?)], rest, :normal}
   end
 
-  defp discard_zero_width_assertion([?( | rest], rparens_left, false) do
-    discard_zero_width_assertion(rest, rparens_left + 1, false)
+  defp scan_step([c | rest], :inline_comment) do
+    {:opaque, [c], rest, :inline_comment}
   end
 
-  defp discard_zero_width_assertion([?) | rest], 0, false), do: rest
-
-  defp discard_zero_width_assertion([?) | rest], rparens_left, false) when rparens_left > 0 do
-    discard_zero_width_assertion(rest, rparens_left - 1, false)
+  defp scan_step([?\\, ?Q | rest], state) when state in [:class_start, :class] do
+    {:opaque, [?Q, ?\\], rest, {:quoted, state}}
   end
 
-  defp discard_zero_width_assertion([_ | rest], rparens_left, false) do
-    discard_zero_width_assertion(rest, rparens_left, false)
+  defp scan_step([?\\, ?E | rest], :class_start) do
+    {:opaque, [?E, ?\\], rest, :class_start}
+  end
+
+  defp scan_step([?\\, c | rest], state) when state in [:class_start, :class] do
+    {:opaque, [c, ?\\], rest, :class}
+  end
+
+  defp scan_step([?[, ?: | rest], state) when state in [:class_start, :class] do
+    case consume_posix_raw(rest, [?:, ?[]) do
+      {:ok, consumed_rev, remaining} -> {:opaque, consumed_rev, remaining, :class}
+      :error -> {:opaque, [?:, ?[], rest, :class}
+    end
+  end
+
+  defp scan_step([?] | rest], :class_start) do
+    {:opaque, [?]], rest, :class}
+  end
+
+  defp scan_step([?] | rest], :class) do
+    {:opaque, [?]], rest, :normal}
+  end
+
+  defp scan_step([c | rest], state) when state in [:class_start, :class] do
+    {:opaque, [c], rest, :class}
+  end
+
+  defp scan_step([?\\, ?Q | rest], :normal) do
+    {:opaque, [?Q, ?\\], rest, {:quoted, :normal}}
+  end
+
+  defp scan_step([?\\, c | rest], :normal) do
+    {:opaque, [c, ?\\], rest, :normal}
+  end
+
+  defp scan_step([?(, ??, ?# | rest], :normal) do
+    {:opaque, [?#, ??, ?(], rest, :inline_comment}
+  end
+
+  defp scan_step([?[, ?^ | rest], :normal) do
+    {:opaque, [?^, ?[], rest, :class_start}
+  end
+
+  defp scan_step([?[ | rest], :normal) do
+    {:opaque, [?[], rest, :class_start}
+  end
+
+  defp scan_step(_chars, :normal), do: :normal_char
+
+  defp consume_posix_raw([?^ | rest], acc), do: consume_posix_raw_name(rest, [?^ | acc], 0)
+  defp consume_posix_raw(rest, acc), do: consume_posix_raw_name(rest, acc, 0)
+
+  defp consume_posix_raw_name([?:, ?] | rest], acc, len) when len > 0 do
+    {:ok, [?], ?: | acc], rest}
+  end
+
+  defp consume_posix_raw_name([c | rest], acc, len) when c in ?a..?z do
+    consume_posix_raw_name(rest, [c | acc], len + 1)
+  end
+
+  defp consume_posix_raw_name(_rest, _acc, _len), do: :error
+
+  defp count_capture_groups(chars), do: count_capture_groups(chars, :normal, 0)
+  defp count_capture_groups([], _state, count), do: count
+
+  defp count_capture_groups(chars, state, count) do
+    case scan_step(chars, state) do
+      {:opaque, _consumed, rest, next_state} ->
+        count_capture_groups(rest, next_state, count)
+
+      :normal_char ->
+        case chars do
+          [?(, ??, ?P, ?< | rest] ->
+            count_capture_groups(rest, :normal, count + 1)
+
+          [?(, ??, ?<, c | rest] when c not in [?=, ?!] ->
+            count_capture_groups(rest, :normal, count + 1)
+
+          [?(, ?? | rest] ->
+            count_capture_groups(rest, :normal, count)
+
+          [?(, ?* | rest] ->
+            count_capture_groups(rest, :normal, count)
+
+          [?( | rest] ->
+            count_capture_groups(rest, :normal, count + 1)
+
+          [_ | rest] ->
+            count_capture_groups(rest, :normal, count)
+        end
+    end
+  end
+
+  # Skip until the matching closing ')' of a zero-width assertion or discarded atomic branch
+  defp discard_zero_width_assertion(chars, depth \\ 0, state \\ :normal)
+
+  defp discard_zero_width_assertion(chars, depth, state) do
+    case scan_step(chars, state) do
+      {:opaque, _consumed, rest, next_state} ->
+        discard_zero_width_assertion(rest, depth, next_state)
+
+      :normal_char ->
+        case chars do
+          [?( | rest] -> discard_zero_width_assertion(rest, depth + 1, :normal)
+          [?) | rest] when depth == 0 -> rest
+          [?) | rest] -> discard_zero_width_assertion(rest, depth - 1, :normal)
+          [_ | rest] -> discard_zero_width_assertion(rest, depth, :normal)
+        end
+    end
   end
 
   defp discard_named_group([?> | rest]), do: rest
@@ -307,130 +426,120 @@ defmodule MoreStreamData.RegexGen.Tokenizer do
   defp discard_comment([?) | rest]), do: rest
   defp discard_comment([_ | rest]), do: discard_comment(rest)
 
-  defp atomic_group(rest, acc, depth \\ 0, in_class? \\ false)
+  defp atomic_group(chars, acc, depth \\ 0, state \\ :normal)
 
-  defp atomic_group([?\\, c | rest], acc, depth, in_class?) do
-    atomic_group(rest, [c, ?\\ | acc], depth, in_class?)
-  end
+  defp atomic_group(chars, acc, depth, state) do
+    case scan_step(chars, state) do
+      {:opaque, consumed_rev, rest, next_state} ->
+        atomic_group(rest, consumed_rev ++ acc, depth, next_state)
 
-  defp atomic_group([?[ | rest], acc, depth, false) do
-    atomic_group(rest, [?[ | acc], depth, true)
-  end
+      :normal_char ->
+        case chars do
+          [?( | rest] ->
+            atomic_group(rest, [?( | acc], depth + 1, :normal)
 
-  defp atomic_group([?] | rest], acc, depth, true) do
-    atomic_group(rest, [?] | acc], depth, false)
-  end
+          [?| | rest] when depth == 0 ->
+            Enum.reverse([?) | acc]) ++ discard_zero_width_assertion(rest, 0, :normal)
 
-  defp atomic_group([c | rest], acc, depth, true) do
-    atomic_group(rest, [c | acc], depth, true)
-  end
+          [?) | rest] when depth == 0 ->
+            Enum.reverse([?) | acc]) ++ rest
 
-  defp atomic_group([?( | rest], acc, depth, false) do
-    atomic_group(rest, [?( | acc], depth + 1, false)
-  end
+          [?) | rest] ->
+            atomic_group(rest, [?) | acc], depth - 1, :normal)
 
-  defp atomic_group([?| | rest], acc, 0, false) do
-    # Discard until we find the matching closing ')'. Then put the accumulated values
-    # back and tokenize everything
-    Enum.reverse([?) | acc]) ++ discard_rest_of_group(rest, 0, false)
-  end
-
-  # Special case when there was no "|"
-  defp atomic_group([?) | rest], acc, 0, false), do: Enum.reverse([?) | acc]) ++ rest
-
-  defp atomic_group([?) | rest], acc, depth, false) when depth > 0 do
-    atomic_group(rest, [?) | acc], depth - 1, false)
-  end
-
-  defp atomic_group([c | rest], acc, depth, false) do
-    atomic_group(rest, [c | acc], depth, false)
-  end
-
-  defp discard_rest_of_group([?\\, _escaped | rest], depth, in_class?) do
-    discard_rest_of_group(rest, depth, in_class?)
-  end
-
-  defp discard_rest_of_group([?[ | rest], depth, false) do
-    discard_rest_of_group(rest, depth, true)
-  end
-
-  defp discard_rest_of_group([?] | rest], depth, true) do
-    discard_rest_of_group(rest, depth, false)
-  end
-
-  defp discard_rest_of_group([_char | rest], depth, true) do
-    discard_rest_of_group(rest, depth, true)
-  end
-
-  defp discard_rest_of_group([?( | rest], depth, false) do
-    discard_rest_of_group(rest, depth + 1, false)
-  end
-
-  defp discard_rest_of_group([?) | rest], 0, false), do: rest
-
-  defp discard_rest_of_group([?) | rest], depth, false) when depth > 0 do
-    discard_rest_of_group(rest, depth - 1, false)
-  end
-
-  defp discard_rest_of_group([_char | rest], depth, false) do
-    discard_rest_of_group(rest, depth, false)
+          [c | rest] ->
+            atomic_group(rest, [c | acc], depth, :normal)
+        end
+    end
   end
 
   # When inside character class "[]" everything is considered as literal except
-  # for ranges like [a-z], POSIX classes like [:alpha:], and meta sequences like \w
+  # for ranges like [a-z], POSIX classes like [:alpha:], \Q...\E quoting, and meta sequences like \w
   @spec character_class(charlist()) :: {[token()], charlist()}
-  defp character_class(pattern), do: character_class(pattern, [], true)
+  defp character_class(pattern), do: character_class_loop(pattern, false, true, [])
 
-  defp character_class([?] | rest], items, false), do: {Enum.reverse(items), rest}
+  defp character_class_loop(chars, in_quote?, first?, items) do
+    case next_class_element(chars, in_quote?, first?) do
+      {:close, rest} ->
+        {Enum.reverse(items), rest}
 
-  defp character_class([?\\, ?Q | rest], items, _first?) do
-    {quoted, remaining} = consume_quoted_literals(rest, [])
-    character_class(remaining, quoted ++ items, false)
+      {:tokens, tokens, rest, next_quote?} ->
+        character_class_loop(rest, next_quote?, false, Enum.reverse(tokens) ++ items)
+
+      {:literal, low, rest, next_quote?} ->
+        handle_class_literal(low, rest, next_quote?, items)
+    end
   end
 
-  defp character_class([?[, ?: | rest] = pattern, items, first?) do
+  defp handle_class_literal(low, rest, in_quote?, items) do
+    case peek_unquoted_dash(rest, in_quote?) do
+      {:dash, after_dash} ->
+        case next_class_element(after_dash, false, false) do
+          {:close, remaining} ->
+            {Enum.reverse([literal(?-), literal(low) | items]), remaining}
+
+          {:literal, high, remaining, next_quote?} when low <= high ->
+            character_class_loop(remaining, next_quote?, false, [{:range, {low, high}} | items])
+
+          {:literal, high, _remaining, _next_quote?} ->
+            raise UnsupportedToken, token: <<low::utf8, ?-, high::utf8>>
+
+          {:tokens, tokens, remaining, next_quote?} ->
+            character_class_loop(
+              remaining,
+              next_quote?,
+              false,
+              Enum.reverse(tokens) ++ [literal(?-), literal(low) | items]
+            )
+        end
+
+      :no_dash ->
+        character_class_loop(rest, in_quote?, false, [literal(low) | items])
+    end
+  end
+
+  defp peek_unquoted_dash([?\\, ?E | rest], true), do: peek_unquoted_dash(rest, false)
+  defp peek_unquoted_dash(_chars, true), do: :no_dash
+  defp peek_unquoted_dash([?\\, ?E | rest], false), do: peek_unquoted_dash(rest, false)
+  defp peek_unquoted_dash([?\\, ?Q, ?\\, ?E | rest], false), do: peek_unquoted_dash(rest, false)
+  defp peek_unquoted_dash([?- | rest], false), do: {:dash, rest}
+  defp peek_unquoted_dash(_chars, false), do: :no_dash
+
+  defp next_class_element([?\\, ?E | rest], true, first?),
+    do: next_class_element(rest, false, first?)
+
+  defp next_class_element([ch | rest], true, _first?), do: {:literal, ch, rest, true}
+
+  defp next_class_element([?\\, ?Q | rest], false, first?),
+    do: next_class_element(rest, true, first?)
+
+  defp next_class_element([?\\, ?E | rest], false, first?),
+    do: next_class_element(rest, false, first?)
+
+  defp next_class_element([?] | rest], false, false), do: {:close, rest}
+
+  defp next_class_element([?[, ?: | rest] = chars, false, _first?) do
     case parse_posix_class(rest) do
-      {:ok, posix_tokens, remaining} ->
-        character_class(remaining, Enum.reverse(posix_tokens) ++ items, false)
-
-      :not_posix ->
-        parse_class_item(pattern, items, first?)
+      {:ok, posix_tokens, remaining} -> {:tokens, posix_tokens, remaining, false}
+      :not_posix -> parse_class_atom_element(chars)
     end
   end
 
-  defp character_class(pattern, items, first?), do: parse_class_item(pattern, items, first?)
+  defp next_class_element(chars, false, _first?), do: parse_class_atom_element(chars)
 
-  defp parse_class_item(pattern, items, _first?) do
-    case parse_class_atom(pattern) do
-      {:token, token, rest} ->
-        character_class(rest, [token | items], false)
-
-      {:literal, low, [?-, ?] | rest]} ->
-        {Enum.reverse([literal(?-), literal(low) | items]), rest}
-
-      {:literal, low, [?- | after_dash]} ->
-        parse_class_range(low, after_dash, items)
-
-      {:literal, char, rest} ->
-        character_class(rest, [literal(char) | items], false)
-    end
-  end
-
-  defp parse_class_range(low, after_dash, items) do
-    case parse_class_atom(after_dash) do
-      {:literal, high, rest} when low <= high ->
-        character_class(rest, [{:range, {low, high}} | items], false)
-
-      {:literal, high, _rest} ->
-        raise UnsupportedToken, token: <<low::utf8, ?-, high::utf8>>
-
-      {:token, token, rest} ->
-        character_class(rest, [token, literal(?-), literal(low) | items], false)
+  defp parse_class_atom_element(chars) do
+    case parse_class_atom(chars) do
+      {:token, token, rest} -> {:tokens, [token], rest, false}
+      {:literal, ch, rest} -> {:literal, ch, rest, false}
     end
   end
 
   defp parse_class_atom([?\\, s | rest]) when s in @meta_sequences do
     {:token, to_meta_sequence(s), rest}
+  end
+
+  defp parse_class_atom([?\\, ?b | rest]) do
+    {:literal, ?\b, rest}
   end
 
   defp parse_class_atom([?\\, ?c, char | rest]) when char in 0x20..0x7E do
@@ -454,8 +563,8 @@ defmodule MoreStreamData.RegexGen.Tokenizer do
     {:literal, value, remaining}
   end
 
-  defp parse_class_atom([?\\, ?0 | rest]) do
-    {value, remaining} = consume_octal_up_to_two(rest)
+  defp parse_class_atom([?\\, d | rest]) when d in ?0..?7 do
+    {value, remaining} = consume_octal_up_to_three([d | rest])
     {:literal, value, remaining}
   end
 
@@ -678,6 +787,29 @@ defmodule MoreStreamData.RegexGen.Tokenizer do
     do: consume_quoted_literals(rest, [literal(ch) | acc])
 
   defp octal_digit?(d), do: d in ?0..?7
+
+  defp consume_octal_up_to_three([d1, d2, d3 | rest]) do
+    cond do
+      octal_digit?(d2) and octal_digit?(d3) ->
+        {String.to_integer(<<d1, d2, d3>>, 8), rest}
+
+      octal_digit?(d2) ->
+        {String.to_integer(<<d1, d2>>, 8), [d3 | rest]}
+
+      true ->
+        {String.to_integer(<<d1>>, 8), [d2, d3 | rest]}
+    end
+  end
+
+  defp consume_octal_up_to_three([d1, d2 | rest]) do
+    if octal_digit?(d2) do
+      {String.to_integer(<<d1, d2>>, 8), rest}
+    else
+      {String.to_integer(<<d1>>, 8), [d2 | rest]}
+    end
+  end
+
+  defp consume_octal_up_to_three([d1 | rest]), do: {String.to_integer(<<d1>>, 8), rest}
 
   defp consume_octal_up_to_two([d1, d2 | rest]) do
     cond do

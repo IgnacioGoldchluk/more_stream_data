@@ -7,7 +7,7 @@
     - Apply `adjust_exp/1` consistently for upper-bounded `{nil, max}` generation and handle `±Infinity` / `NaN` / invalid bounds cleanly
 - `duration/1`:
     - Fix keyword list `:max` option crashing due to updating `:min` instead of `:max`
-    - Combine `:second` and `:microsecond` bounds into total microseconds, promote precision when generating non-zero microseconds, and validate `min <= max` upfront
+    - Combine `:second` and `:microsecond` bounds into total microseconds, promote precision when generating sub-precision microseconds (for all bound precisions `0..5`), and validate `min <= max` upfront
     - Include `:week` and microsecond precision `0..6` in unbounded `duration/0` and document independent month/time bound normalization
 - `ip_address/1`:
     - Validate CIDR prefix length bounds (`0..32` for IPv4, `0..128` for IPv6) and reject invalid option types with `ArgumentError`
@@ -22,24 +22,24 @@
     - Always generate at least one subdomain label (preventing bare TLDs without a dot)
     - Enforce RFC-1035 maximum dotted domain length of 253 characters (instead of 255)
 - `email/1`:
-    - Enforce `:max_length` when custom `:domains` are provided (generating the custom domain first to avoid `FilterTooNarrowError` on tight lengths) and clamp generated domain `:max_length` to 253 to avoid crashing when `:max_length >= 256`
+    - Enforce `:max_length` when custom `:domains` are provided (generating the custom domain first to avoid `FilterTooNarrowError` on tight lengths), validate `:domains` upfront (falling back to default on `nil`), and clamp generated domain `:max_length` to 253 to avoid crashing when `:max_length >= 256`
 - `sample/2`:
     - Validate non-negative `:min_length` / `:max_length` and ensure `:min_length <= length(enum)`
 - `from_regex/2`:
     - Fix `\h` / `\H` to include horizontal tab (`\t`)
     - Fix negative character classes `[^...]` for `\v`/`\V`, `:character_set`, `:caseless` (`/i`), and empty complements
     - Fix trailing, union-adjacent, and lookaround-only negative lookarounds (`a(?!b)`, `(a(?!b)|c)`, `a((?!b))c`, `((?!a)|b)`) crashing AST parsing, and run zero-width assertion filtering after anchor expansion
-    - Fix character class parsing for leading `]` (`[]a]`, `[^]a]`), hex/octal escapes inside classes (`[\x20]`, `[\012]`), escaped range endpoints (`[A-\]]`, `[\t-z]`, `[\--a]`), and POSIX character classes (`[[:alpha:]]`, `[[:^digit:]]`)
-    - Fix octal escapes (`\012`, `\o{...}`), add `\Q...\E` literal quoting, and match PCRE2 `(?#...)` comment termination at the first `)`
+    - Fix character class parsing for leading `]` (`[]a]`, `[^]a]`), hex/octal escapes inside classes (`[\x20]`, `[\012]`, `[\101]`), `[\b]` backspace, escaped range endpoints (`[A-\]]`, `[\t-z]`, `[\--a]`), POSIX character classes (`[[:alpha:]]`, `[[:^digit:]]`, empty sibling complements like `[[:^ascii:]a]`), and `\Q...\E` / stray `\E` edge cases (`[\Qa\E-z]`, `[a-\Qz\E]`, `[\Q\E]]`, `[a\Eb]`)
+    - Fix octal escapes (`\012`, `\100`, `\o{...}`), add `\Q...\E` literal quoting (and ignore stray `\E`), and match PCRE2 `(?#...)` comment termination at the first `)`
     - Fix `{m,n}` repetition parsing for unanchored braces (`a{foo}b{3}`), `{}` / `{,}`, and possessive quantifiers (`*+`, `++`, `?+`, `{m,n}+`)
     - Fix empty unions (`|a`, `a|`, `a||b`, `(|)`, `^a|$`) and empty groups (`a()b`)
     - Fix `\cX` control character escapes and 0–2 digit `\x` hex escapes
-    - Fix `/x` extended mode stripping `#`, `\n`, escaped whitespace, `\]`, `\\#`, POSIX classes, `\Q...\E` quoted literals, and inline comments containing `[` or `#`
+    - Fix `/x` extended mode stripping `#`, `\n`, escaped whitespace, `\]`, `\\#`, POSIX classes, `\Q...\E` quoted literals (including empty `\Q\E` / stray `\E` before leading `]`), and inline comments containing `[` or `#`
     - Push ASCII case-insensitivity (`/i`) into AST character generation instead of post-hoc `Utils.recase/1`, preventing corruption of non-ASCII literals (`ß`, `µ`, `é`) and fixing nested negated POSIX classes (`[^[:^lower:]]`) under `/i`
     - Allow `\r` for `.` without `/s` in PCRE default `LF` mode
-    - Fix atomic groups `(?>...)` with nested groups or escaped pipes and lookarounds containing character classes
+    - Fix atomic groups `(?>...)` and negative lookarounds with nested groups, escaped pipes, leading `]` character classes, POSIX classes, and `\Q...\E` quoting
     - Fix `AST.merge_concat/2` tuple pattern so literals collapse after anchors and meta sequences
-    - Fix `:max_length` validation for exact quantifiers `{m}`, multi-part concatenations, infeasible union branch pruning, zero-minimum quantifiers (`(a?){5}`), and short multiline prefix slicing
+    - Fix `:max_length` validation for exact quantifiers `{m}`, multi-part concatenations, infeasible union branch pruning, zero-minimum quantifiers (`(a?){5}`), and direct bounded prefix/suffix generation under `:max_length`
     - Validate `:character_set` option upfront (`:all` or `:printable`)
     - Support Python-style named groups `(?P<name>...)` and raise `UnsupportedToken` cleanly for inline modifiers, PCRE verbs, `\B`, and non-ASCII invalid ranges/escapes
     - Emit a warning when the unsupported `/u` modifier is used
@@ -47,7 +47,7 @@
 ### Internal
 - Precompute complement codepoint sets at compile time in `MoreStreamData.RegexGen.Strategy` to avoid per-character `StreamData.filter/2` and `MapSet` allocations
 - Precompile IANA special IP ranges and use bitstring matching in `ip_address/1`
-- Replace regex compilation in `MoreStreamData.Domain.label_gen/1` with direct `StreamData` combinators, precompute TLD length buckets at compile time, cap label count in `domain/1`, and remove redundant domain filtering in `email/1`
+- Replace regex compilation in `MoreStreamData.Domain.label_gen/1` with direct `StreamData` combinators, precompute TLD length buckets at compile time, use lightweight ASCII byte recasing for TLDs in `MoreStreamData.Domain.domain_gen/1`, cap label count in `domain/1`, and remove redundant domain filtering in `email/1`
 - Flatten regex `:concat` and `:union` AST nodes to n-ary lists for uniform union sampling and linear concatenation, and propagate `:max_length` length budgets through `Strategy`
 - Hoist `url/0`'s printable ASCII list to a module attribute, refine zero-spanning exponent selection in `decimal/1`, and replace `StreamData.bind/2` + `StreamData.constant/1` with `StreamData.map/2` across generators
 - Fix broken typespecs, documentation links/examples, and test assertions
