@@ -94,16 +94,14 @@ defmodule MoreStreamData.RegexGen.IntervalSet do
         [single]
 
       many ->
-        points =
-          many
-          |> Enum.flat_map(fn set ->
-            Enum.flat_map(set, fn {lo, hi} -> [lo, hi + 1] end)
-          end)
-          |> Enum.sort()
-          |> Enum.dedup()
-
-        indexed = Enum.with_index(many)
-        build_minterms(points, indexed)
+        many
+        |> Enum.with_index()
+        |> Enum.flat_map(fn {set, idx} ->
+          bit = Bitwise.bsl(1, idx)
+          Enum.flat_map(set, fn {lo, hi} -> [{lo, bit}, {hi + 1, bit}] end)
+        end)
+        |> Enum.sort_by(&elem(&1, 0))
+        |> sweep_minterms(0, nil, %{})
     end
   end
 
@@ -219,28 +217,28 @@ defmodule MoreStreamData.RegexGen.IntervalSet do
     end
   end
 
-  defp build_minterms(points, indexed_sets) do
-    points
-    |> Enum.chunk_every(2, 1, :discard)
-    |> Enum.reduce(%{}, fn [p1, p2], groups ->
-      lo = p1
-      hi = p2 - 1
-      sig = signature(lo, indexed_sets)
-
-      if sig == 0 do
-        groups
-      else
-        Map.update(groups, sig, [{lo, hi}], &[{lo, hi} | &1])
-      end
-    end)
+  defp sweep_minterms([], _sig, _prev_pos, groups) do
+    groups
     |> Map.values()
-    |> Enum.map(fn intervals -> intervals |> Enum.reverse() |> from_list() end)
+    |> Enum.map(fn intervals -> intervals |> Enum.reverse() |> merge_sorted([]) end)
     |> Enum.sort()
   end
 
-  defp signature(cp, indexed_sets) do
-    Enum.reduce(indexed_sets, 0, fn {set, idx}, acc ->
-      if member?(set, cp), do: Bitwise.bor(acc, Bitwise.bsl(1, idx)), else: acc
-    end)
+  defp sweep_minterms([{pos, _bit} | _] = events, sig, prev_pos, groups) do
+    groups =
+      if sig != 0 and prev_pos != nil and prev_pos < pos do
+        Map.update(groups, sig, [{prev_pos, pos - 1}], &[{prev_pos, pos - 1} | &1])
+      else
+        groups
+      end
+
+    {next_sig, rest} = consume_events_at(events, pos, sig)
+    sweep_minterms(rest, next_sig, pos, groups)
   end
+
+  defp consume_events_at([{pos, bit} | rest], pos, sig) do
+    consume_events_at(rest, pos, Bitwise.bxor(sig, bit))
+  end
+
+  defp consume_events_at(rest, _pos, sig), do: {sig, rest}
 end

@@ -171,6 +171,7 @@ defmodule MoreStreamData.RegexGen.Tokenizer do
       has_backrefs?: info.has_backrefs?,
       named_groups: info.named_groups,
       ucp?: ucp?,
+      reject_non_ascii_byte_escapes?: Keyword.get(opts, :reject_non_ascii_byte_escapes, false),
       next_capture: 1,
       completed: MapSet.new(),
       paren_stack: []
@@ -221,14 +222,18 @@ defmodule MoreStreamData.RegexGen.Tokenizer do
     tokenize(rest, [{:lookbehind_start, :positive} | acc], push_paren(st, :other))
   end
 
-  # Negative lookahead, ignore body and mark for post-filter
+  # Negative lookahead, ignore body (advancing capture indices) and mark for post-filter
   defp tokenize([?(, ??, ?! | rest], acc, st) do
-    tokenize(discard_zero_width_assertion(rest), [{:non_token, :negative_lookahead} | acc], st)
+    {body, remaining} = discard_zero_width_assertion_with_body(rest)
+    next_st = advance_discarded_captures(st, body)
+    tokenize(remaining, [{:non_token, :negative_lookahead} | acc], next_st)
   end
 
-  # Negative lookbehind, ignore body and mark for post-filter
+  # Negative lookbehind, ignore body (advancing capture indices) and mark for post-filter
   defp tokenize([?(, ??, ?<, ?! | rest], acc, st) do
-    tokenize(discard_zero_width_assertion(rest), [{:non_token, :negative_lookbehind} | acc], st)
+    {body, remaining} = discard_zero_width_assertion_with_body(rest)
+    next_st = advance_discarded_captures(st, body)
+    tokenize(remaining, [{:non_token, :negative_lookbehind} | acc], next_st)
   end
 
   defp tokenize([?(, ??, ?> | rest], acc, st) do
@@ -312,6 +317,7 @@ defmodule MoreStreamData.RegexGen.Tokenizer do
     cond do
       length(digits) >= 2 and d in ?1..?7 and octal_digit?(hd(rest)) and num > st.total_captures ->
         {value, remaining} = consume_octal_up_to_three([d | rest])
+        validate_byte_escape!(value, st)
         tokenize(remaining, [{:literal, value} | acc], st)
 
       num <= st.total_captures and MapSet.member?(st.completed, num) ->
@@ -380,22 +386,26 @@ defmodule MoreStreamData.RegexGen.Tokenizer do
   defp tokenize([?\\, ?x, ?{ | rest], acc, st) do
     {hex_digits, rest} = consume_until_brace([], rest)
     value = if(hex_digits == "", do: 0, else: String.to_integer(hex_digits, 16))
+    validate_byte_escape!(value, st)
     tokenize(rest, [{:literal, value} | acc], st)
   end
 
   defp tokenize([?\\, ?x | rest], acc, st) do
     {value, remaining} = consume_hex_up_to_two(rest)
+    validate_byte_escape!(value, st)
     tokenize(remaining, [{:literal, value} | acc], st)
   end
 
   defp tokenize([?\\, ?o, ?{ | rest], acc, st) do
     {oct_digits, rest} = consume_until_brace([], rest)
     value = if(oct_digits == "", do: 0, else: String.to_integer(oct_digits, 8))
+    validate_byte_escape!(value, st)
     tokenize(rest, [{:literal, value} | acc], st)
   end
 
   defp tokenize([?\\, ?0 | rest], acc, st) do
     {value, remaining} = consume_octal_up_to_two(rest)
+    validate_byte_escape!(value, st)
     tokenize(remaining, [{:literal, value} | acc], st)
   end
 
@@ -696,21 +706,13 @@ defmodule MoreStreamData.RegexGen.Tokenizer do
     {:opaque, [?E, ?\\], rest, return_state}
   end
 
-  defp scan_step([c | rest], {:quoted, :class_start}) do
-    {:opaque, [c], rest, {:quoted, :class}}
-  end
+  defp scan_step([c | rest], {:quoted, :class_start}), do: {:opaque, [c], rest, {:quoted, :class}}
 
-  defp scan_step([c | rest], {:quoted, return_state}) do
-    {:opaque, [c], rest, {:quoted, return_state}}
-  end
+  defp scan_step([c | rest], {:quoted, return_state}),
+    do: {:opaque, [c], rest, {:quoted, return_state}}
 
-  defp scan_step([?) | rest], :inline_comment) do
-    {:opaque, [?)], rest, :normal}
-  end
-
-  defp scan_step([c | rest], :inline_comment) do
-    {:opaque, [c], rest, :inline_comment}
-  end
+  defp scan_step([?) | rest], :inline_comment), do: {:opaque, [?)], rest, :normal}
+  defp scan_step([c | rest], :inline_comment), do: {:opaque, [c], rest, :inline_comment}
 
   defp scan_step([?\\, ?Q | rest], state) when state in [:class_start, :class] do
     {:opaque, [?Q, ?\\], rest, {:quoted, state}}
@@ -731,34 +733,17 @@ defmodule MoreStreamData.RegexGen.Tokenizer do
     end
   end
 
-  defp scan_step([?] | rest], :class_start) do
-    {:opaque, [?]], rest, :class}
-  end
-
-  defp scan_step([?] | rest], :class) do
-    {:opaque, [?]], rest, :normal}
-  end
+  defp scan_step([?] | rest], :class_start), do: {:opaque, [?]], rest, :class}
+  defp scan_step([?] | rest], :class), do: {:opaque, [?]], rest, :normal}
 
   defp scan_step([c | rest], state) when state in [:class_start, :class] do
     {:opaque, [c], rest, :class}
   end
 
-  defp scan_step([?\\, ?Q | rest], :normal) do
-    {:opaque, [?Q, ?\\], rest, {:quoted, :normal}}
-  end
-
-  defp scan_step([?(, ??, ?# | rest], :normal) do
-    {:opaque, [?#, ??, ?(], rest, :inline_comment}
-  end
-
-  defp scan_step([?[, ?^ | rest], :normal) do
-    {:opaque, [?^, ?[], rest, :class_start}
-  end
-
-  defp scan_step([?[ | rest], :normal) do
-    {:opaque, [?[], rest, :class_start}
-  end
-
+  defp scan_step([?\\, ?Q | rest], :normal), do: {:opaque, [?Q, ?\\], rest, {:quoted, :normal}}
+  defp scan_step([?(, ??, ?# | rest], :normal), do: {:opaque, [?#, ??, ?(], rest, :inline_comment}
+  defp scan_step([?[, ?^ | rest], :normal), do: {:opaque, [?^, ?[], rest, :class_start}
+  defp scan_step([?[ | rest], :normal), do: {:opaque, [?[], rest, :class_start}
   defp scan_step(_chars, :normal), do: :normal_char
 
   defp consume_posix_raw([?^ | rest], acc), do: consume_posix_raw_name(rest, [?^ | acc], 0)
@@ -804,11 +789,8 @@ defmodule MoreStreamData.RegexGen.Tokenizer do
 
   defp analyze_loop(chars, state, st) do
     case scan_step(chars, state) do
-      {:opaque, _consumed, rest, next_state} ->
-        analyze_loop(rest, next_state, st)
-
-      :normal_char ->
-        analyze_normal(chars, st)
+      {:opaque, _consumed, rest, next_state} -> analyze_loop(rest, next_state, st)
+      :normal_char -> analyze_normal(chars, st)
     end
   end
 
@@ -900,24 +882,50 @@ defmodule MoreStreamData.RegexGen.Tokenizer do
     }
   end
 
-  # Skip until the matching closing ')' of a zero-width assertion or discarded atomic branch
-  defp discard_zero_width_assertion(chars, depth \\ 0, state \\ :normal)
-
+  # Skip until the matching closing ')' of a discarded atomic branch
   defp discard_zero_width_assertion(chars, depth, state) do
+    {_body, remaining} = discard_zero_width_assertion_with_body(chars, [], depth, state)
+    remaining
+  end
+
+  defp discard_zero_width_assertion_with_body(chars, acc \\ [], depth \\ 0, state \\ :normal)
+
+  defp discard_zero_width_assertion_with_body(chars, acc, depth, state) do
     case scan_step(chars, state) do
-      {:opaque, _consumed, rest, next_state} ->
-        discard_zero_width_assertion(rest, depth, next_state)
+      {:opaque, consumed_rev, rest, next_state} ->
+        discard_zero_width_assertion_with_body(rest, consumed_rev ++ acc, depth, next_state)
 
       :normal_char ->
         case chars do
-          [?\\, _c | rest] -> discard_zero_width_assertion(rest, depth, :normal)
-          [?( | rest] -> discard_zero_width_assertion(rest, depth + 1, :normal)
-          [?) | rest] when depth == 0 -> rest
-          [?) | rest] -> discard_zero_width_assertion(rest, depth - 1, :normal)
-          [_ | rest] -> discard_zero_width_assertion(rest, depth, :normal)
+          [?\\, c | rest] ->
+            discard_zero_width_assertion_with_body(rest, [c, ?\\ | acc], depth, :normal)
+
+          [?( | rest] ->
+            discard_zero_width_assertion_with_body(rest, [?( | acc], depth + 1, :normal)
+
+          [?) | rest] when depth == 0 ->
+            {Enum.reverse(acc), rest}
+
+          [?) | rest] ->
+            discard_zero_width_assertion_with_body(rest, [?) | acc], depth - 1, :normal)
+
+          [c | rest] ->
+            discard_zero_width_assertion_with_body(rest, [c | acc], depth, :normal)
         end
     end
   end
+
+  defp advance_discarded_captures(st, body) do
+    inner_caps = analyze_pattern(body).total_captures
+    %{st | next_capture: st.next_capture + inner_caps}
+  end
+
+  defp validate_byte_escape!(value, %{reject_non_ascii_byte_escapes?: true}) when value > 127 do
+    raise ArgumentError,
+          "non-ASCII byte escape (0x#{Integer.to_string(value, 16)}) requires the /u (unicode) modifier for valid UTF-8 generation"
+  end
+
+  defp validate_byte_escape!(_value, _st), do: :ok
 
   defp discard_until([target | rest], target), do: rest
   defp discard_until([_ | rest], target), do: discard_until(rest, target)
@@ -1287,9 +1295,7 @@ defmodule MoreStreamData.RegexGen.Tokenizer do
   defp can_end?(:string_end_or_newline), do: true
   defp can_end?(_), do: false
 
-  defp can_start?(token) do
-    group_start?(token) or operand_start?(token)
-  end
+  defp can_start?(token), do: group_start?(token) or operand_start?(token)
 
   defp operand_start?(:empty), do: true
   defp operand_start?({:literal, _}), do: true
@@ -1348,14 +1354,9 @@ defmodule MoreStreamData.RegexGen.Tokenizer do
 
   defp consume_octal_up_to_three([d1, d2, d3 | rest]) do
     cond do
-      octal_digit?(d2) and octal_digit?(d3) ->
-        {String.to_integer(<<d1, d2, d3>>, 8), rest}
-
-      octal_digit?(d2) ->
-        {String.to_integer(<<d1, d2>>, 8), [d3 | rest]}
-
-      true ->
-        {String.to_integer(<<d1>>, 8), [d2, d3 | rest]}
+      octal_digit?(d2) and octal_digit?(d3) -> {String.to_integer(<<d1, d2, d3>>, 8), rest}
+      octal_digit?(d2) -> {String.to_integer(<<d1, d2>>, 8), [d3 | rest]}
+      true -> {String.to_integer(<<d1>>, 8), [d2, d3 | rest]}
     end
   end
 

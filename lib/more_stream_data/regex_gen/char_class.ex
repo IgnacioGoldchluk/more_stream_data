@@ -147,7 +147,14 @@ defmodule MoreStreamData.RegexGen.CharClass do
   end
 
   def resolve({:literal, cp}, opts) when is_integer(cp) do
-    maybe_expand_caseless(IntervalSet.singleton(cp), opts)
+    set = maybe_expand_caseless(IntervalSet.singleton(cp), opts)
+
+    if :caseless in opts[:regex_opts] do
+      inter = IntervalSet.intersection(set, universe(opts))
+      if(IntervalSet.empty?(inter), do: set, else: inter)
+    else
+      set
+    end
   end
 
   def resolve({:character_class, :positive, items}, opts) do
@@ -160,7 +167,14 @@ defmodule MoreStreamData.RegexGen.CharClass do
       |> IntervalSet.intersection(univ)
 
     if IntervalSet.empty?(set) do
-      raise ArgumentError, "negative character class matches no characters"
+      msg =
+        if Enum.all?(items, &match?({:character_class, :negative, _}, &1)) do
+          "negative character class matches no characters"
+        else
+          "character class matches no characters"
+        end
+
+      raise ArgumentError, msg
     end
 
     set

@@ -47,5 +47,58 @@ defmodule MoreStreamData.RegexGen.AutomatonTest do
         Automaton.to_stream_data(dfa, 5)
       end
     end
+
+    test "enforces guards across lookaround split points and nested lookarounds" do
+      for unsat <- [
+            "a\\b(?=b)b",
+            "ax(?=b)^b",
+            "(?:(?=a)a)^b",
+            "$(?=a)a",
+            "a(?<=a)^",
+            "foo(?=^bar)bar",
+            "foo(?<=foo$)bar"
+          ] do
+        ast = unsat |> Tokenizer.tokenize() |> AST.parse()
+
+        assert {:error, :unsatisfiable} =
+                 Automaton.compile(ast, default_opts([:multiline]), false, false),
+               "expected #{inspect(unsat)} to be unsatisfiable"
+      end
+
+      for {pattern, regex, regex_opts} <- [
+            {"a\\B(?=b)b", ~r/a\B(?=b)b/, []},
+            {"(?:(?=a)a)\\Bb", ~r/(?:(?=a)a)\Bb/, []},
+            {"foo\\n(?=^bar)bar", ~r/foo\n(?=^bar)bar/m, [:multiline]},
+            {"foo(?<=foo$)\\nbar", ~r/foo(?<=foo$)\nbar/m, [:multiline]}
+          ] do
+        ast = pattern |> Tokenizer.tokenize() |> AST.parse()
+        assert {:ok, dfa} = Automaton.compile(ast, default_opts(regex_opts), false, false)
+
+        for cps <- Enum.take(Automaton.to_stream_data(dfa, nil), 10) do
+          assert Regex.match?(regex, to_string(cps))
+        end
+      end
+    end
+
+    test "enforces exact CRLF multiline anchors in (*CRLF) mode" do
+      crlf_opts = Keyword.merge(default_opts([:multiline]), newline: :crlf)
+
+      for unsat <- ["a\\n^b", "a\\r^b", "a$\\nb"] do
+        ast = unsat |> Tokenizer.tokenize() |> AST.parse()
+        assert {:error, :unsatisfiable} = Automaton.compile(ast, crlf_opts, false, false)
+      end
+
+      for {pattern, regex} <- [
+            {"a\\r\\n^b", ~r/(*CRLF)a\r\n^b/m},
+            {"a$\\r\\nb", ~r/(*CRLF)a$\r\nb/m}
+          ] do
+        ast = pattern |> Tokenizer.tokenize() |> AST.parse()
+        assert {:ok, dfa} = Automaton.compile(ast, crlf_opts, false, false)
+
+        for cps <- Enum.take(Automaton.to_stream_data(dfa, nil), 10) do
+          assert Regex.match?(regex, to_string(cps))
+        end
+      end
+    end
   end
 end

@@ -819,11 +819,117 @@ defmodule MoreStreamData.RegexGen.StrategyTest do
             ~r/^(?=a)b$/,
             ~r/^(?=a$)ab$/,
             ~r/foo(?=bar)baz/,
-            ~r/^a(?<=b)$/
+            ~r/^a(?<=b)$/,
+            ~r/(?=ab)a\Z/,
+            ~r/a(?=b)\Z/,
+            ~r/a\b(?=b)b/,
+            ~r/ax(?=b)^b/m,
+            ~r/(?:(?=a)a)^b/m,
+            ~r/$(?=a)a/,
+            ~r/a(?<=a)^/,
+            ~r/foo(?=^bar)bar/,
+            ~r/foo(?<=foo$)bar/,
+            ~r/(*CRLF)a\n^b/m,
+            ~r/(*CRLF)a\r^b/m,
+            ~r/(*CRLF)a$\nb/m
           ] do
         assert_raise ArgumentError, ~r/cannot match any string/, fn ->
           Strategy.from_regex(pattern, [])
         end
+      end
+    end
+  end
+
+  describe "soundness & regression edge cases" do
+    property "automaton edge-locking preserves nested anchors, boundaries, and \\Z in unanchored patterns" do
+      patterns = [
+        ~r/a\b|b/,
+        ~r/(?i:a\b)/,
+        ~r/(?=a\b)a/,
+        ~r/(?=a$)a/,
+        ~r/(?=a\z)a/,
+        ~r/a(?<=^a)/,
+        ~r/(?:^a|b)(?=c)/,
+        ~r/foo(?=bar$)|baz/,
+        ~r/(*CRLF)a\Z|b(?=c)/,
+        ~r/(*ANY)a\Z|b(?=c)/,
+        ~r/(*CRLF)(?=a)a\Z/,
+        ~r/a\B(?=b)b/,
+        ~r/(?:(?=a)a)\Bb/
+      ]
+
+      for pattern <- patterns do
+        check all str <- Strategy.from_regex(pattern, []) do
+          assert Regex.match?(pattern, str)
+        end
+      end
+    end
+
+    property "nullable word-boundary patterns never generate boundary-less matches" do
+      for pattern <- [~r/\ba?/, ~r/a?\b/, ~r/\b\w*/, ~r/\ba?\b/, ~r/\Ba?/] do
+        check all str <- Strategy.from_regex(pattern, []) do
+          assert Regex.match?(pattern, str)
+        end
+      end
+    end
+
+    test "word boundaries and backreferences validate minimum length against :max_length upfront" do
+      for {pattern, max_len} <- [
+            {~r/\b!\b/, 2},
+            {~r/\Bword\B/, 5},
+            {~r/\b!/, 1},
+            {~r/\Ba/, 1},
+            {~r/^([a-z]{3})-\1$/, 5}
+          ] do
+        assert_raise ArgumentError, ~r/max_length=#{max_len}/, fn ->
+          Strategy.from_regex(pattern, max_length: max_len)
+        end
+      end
+    end
+
+    test "fallback path strips internal anchors and boundaries cleanly without crashing" do
+      patterns = [
+        ~r/a\n^(\w+)\1/m,
+        ~r/^(\w+)\b\s+\b\1$/,
+        ~r/(\w+)\B\1/,
+        ~r/a{201}\b /,
+        ~r/a{201}\n^b/m
+      ]
+
+      for pattern <- patterns do
+        for str <- Enum.take(Strategy.from_regex(pattern, []), 10) do
+          assert Regex.match?(pattern, str)
+        end
+      end
+    end
+
+    property "negative lookarounds with captures preserve backreference numbering" do
+      for pattern <- [~r/(?!(?<x>a))(?<y>b)\k<y>/, ~r/(?!(a))(b)\2/] do
+        check all str <- Strategy.from_regex(pattern, []) do
+          assert Regex.match?(pattern, str)
+        end
+      end
+    end
+
+    test "caseless literals respect :alphabet, non-/u high byte escapes raise, and empty positive class message is accurate" do
+      for str <- Enum.take(Strategy.from_regex(~r/^a$/i, alphabet: "A"), 20) do
+        assert str == "A"
+      end
+
+      for str <- Enum.take(Strategy.from_regex(~r/^k$/iu, alphabet: "kK"), 20) do
+        assert str in ["k", "K"]
+      end
+
+      for pattern <- [~r/^\xFF$/, ~r/^\o{377}$/] do
+        assert_raise ArgumentError, ~r/requires the \/u \(unicode\) modifier/, fn ->
+          Strategy.from_regex(pattern, [])
+        end
+      end
+
+      assert Enum.all?(Enum.take(Strategy.from_regex(~r/^\xFF$/u, []), 5), &(&1 == "ÿ"))
+
+      assert_raise ArgumentError, "character class matches no characters", fn ->
+        Strategy.from_regex(~r/^[a-z]$/, alphabet: "012")
       end
     end
   end

@@ -21,6 +21,27 @@ defmodule MoreStreamData.RegexGen.Unicode do
   @chunks_key {__MODULE__, :utf8_chunks}
   @casefold_key {__MODULE__, :casefold}
 
+  # Assigned Unicode blocks scanned with PCRE2; uniform unassigned/PUA blocks are probed in O(1).
+  @scan_ranges [
+    {0x00, 0x7F, 1},
+    {0x80, 0x7FF, 2},
+    {0x800, 0xD7FF, 3},
+    {0xE000, 0xFFFF, 3},
+    {0x10_000, 0x1F_FFF, 4},
+    {0x20_000, 0x2F_FFF, 4},
+    {0x30_000, 0x3F_FFF, 4},
+    {0xE0_000, 0xE0_FFF, 4},
+    {0xFF_FFE, 0xFF_FFF, 4},
+    {0x10F_FFE, 0x10F_FFF, 4}
+  ]
+
+  @uniform_blocks [
+    {0x40_000, 0xDF_FFF},
+    {0xE1_000, 0xEF_FFF},
+    {0xF0_000, 0xFF_FFD},
+    {0x100_000, 0x10F_FFD}
+  ]
+
   @spec ascii_all() :: IntervalSet.t()
   def ascii_all, do: @ascii_all
 
@@ -106,13 +127,13 @@ defmodule MoreStreamData.RegexGen.Unicode do
   """
   @spec expand_caseless_unicode(IntervalSet.t()) :: IntervalSet.t()
   def expand_caseless_unicode(set) do
-    {fold_map, fold_groups} = casefold_data()
+    {fold_map, fold_entries} = casefold_data()
 
     extra =
       if IntervalSet.size(set) <= 128 do
         expand_small_set(set, fold_map)
       else
-        expand_large_set(set, fold_groups)
+        expand_large_set(set, fold_entries, [])
       end
 
     IntervalSet.union(set, IntervalSet.from_codepoints(extra))
@@ -123,7 +144,7 @@ defmodule MoreStreamData.RegexGen.Unicode do
   """
   @spec casefold_equivalents(non_neg_integer()) :: [non_neg_integer()]
   def casefold_equivalents(cp) when is_integer(cp) do
-    {fold_map, _groups} = casefold_data()
+    {fold_map, _entries} = casefold_data()
     Map.get(fold_map, cp, [cp])
   end
 
@@ -133,10 +154,15 @@ defmodule MoreStreamData.RegexGen.Unicode do
     end)
   end
 
-  defp expand_large_set(set, fold_groups) do
-    Enum.flat_map(fold_groups, fn group ->
-      if Enum.any?(group, &IntervalSet.member?(set, &1)), do: group, else: []
-    end)
+  defp expand_large_set([], _entries, acc), do: List.flatten(acc)
+  defp expand_large_set(_set, [], acc), do: List.flatten(acc)
+
+  defp expand_large_set([{lo, hi} | rest_set] = set, [{cp, group} | rest_entries] = entries, acc) do
+    cond do
+      cp < lo -> expand_large_set(set, rest_entries, acc)
+      cp > hi -> expand_large_set(rest_set, entries, acc)
+      true -> expand_large_set(set, rest_entries, [group | acc])
+    end
   end
 
   defp cached_pcre(key, pattern, opts) do
@@ -156,12 +182,9 @@ defmodule MoreStreamData.RegexGen.Unicode do
   defp compute_pcre_intervals(pattern, opts) do
     case :re.compile(pattern, opts) do
       {:ok, mp} ->
-        intervals =
-          utf8_chunks()
-          |> Enum.flat_map(&scan_chunk(&1, mp))
-          |> IntervalSet.from_list()
-
-        {:ok, intervals}
+        scanned = Enum.flat_map(utf8_chunks(), &scan_chunk(&1, mp))
+        uniform = Enum.flat_map(@uniform_blocks, &probe_uniform_block(&1, mp))
+        {:ok, IntervalSet.from_list(scanned ++ uniform)}
 
       {:error, _} ->
         :error
@@ -185,13 +208,10 @@ defmodule MoreStreamData.RegexGen.Unicode do
   defp utf8_chunks do
     case :persistent_term.get(@chunks_key, :miss) do
       :miss ->
-        chunks = [
-          {0x00, 1, build_chunk(0x00, 0x7F)},
-          {0x80, 2, build_chunk(0x80, 0x7FF)},
-          {0x800, 3, build_chunk(0x800, 0xD7FF)},
-          {0xE000, 3, build_chunk(0xE000, 0xFFFF)},
-          {0x10_000, 4, build_chunk(0x10_000, 0x10_FFFF)}
-        ]
+        chunks =
+          Enum.map(@scan_ranges, fn {base, hi, width} ->
+            {base, width, base..hi |> Enum.to_list() |> :unicode.characters_to_binary()}
+          end)
 
         :persistent_term.put(@chunks_key, chunks)
         chunks
@@ -201,8 +221,11 @@ defmodule MoreStreamData.RegexGen.Unicode do
     end
   end
 
-  defp build_chunk(lo, hi) do
-    lo..hi |> Enum.to_list() |> :unicode.characters_to_binary()
+  defp probe_uniform_block({lo, hi}, mp) do
+    case :re.run(<<lo::utf8>>, mp) do
+      {:match, _} -> [{lo, hi}]
+      :nomatch -> []
+    end
   end
 
   defp casefold_data do
@@ -239,7 +262,11 @@ defmodule MoreStreamData.RegexGen.Unicode do
         Enum.reduce(group, acc, &Map.put(&2, &1, group))
       end)
 
-    {fold_map, groups}
+    fold_entries =
+      fold_map
+      |> Enum.sort_by(&elem(&1, 0))
+
+    {fold_map, fold_entries}
   end
 
   defp group_by_casefold(cp, acc) do

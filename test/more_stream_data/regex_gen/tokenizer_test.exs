@@ -934,6 +934,38 @@ defmodule MoreStreamData.RegexGen.TokenizerTest do
                    "Unsupported token '\\é' (unknown escaped symbol)",
                    fn -> Tokenizer.tokenize("\\é") end
     end
+
+    test "negative lookarounds advance capture indices without marking captures completed" do
+      assert matches_tokens(~r/(?!(?<x>a))(?<y>b)\k<y>/, [
+               {:non_token, :negative_lookahead},
+               {:capture_start, 2},
+               {:literal, ?b},
+               :rparen,
+               :concat,
+               {:backref, 2}
+             ])
+
+      assert matches_tokens(~r/(?!(a))(b)\2/, [
+               {:non_token, :negative_lookahead},
+               {:capture_start, 2},
+               {:literal, ?b},
+               :rparen,
+               :concat,
+               {:backref, 2}
+             ])
+
+      assert_raise UnsupportedToken, ~r/\\1/, fn ->
+        Tokenizer.tokenize("(?!(a))(b)\\1")
+      end
+    end
+
+    test "reject_non_ascii_byte_escapes option rejects non-ASCII hex and octal byte escapes" do
+      for pattern <- ["\\xFF", "\\x{80}", "\\o{377}", "\\377"] do
+        assert_raise ArgumentError, ~r/requires the \/u \(unicode\) modifier/, fn ->
+          Tokenizer.tokenize(pattern, reject_non_ascii_byte_escapes: true)
+        end
+      end
+    end
   end
 
   describe "atomic group" do
