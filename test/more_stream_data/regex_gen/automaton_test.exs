@@ -100,5 +100,46 @@ defmodule MoreStreamData.RegexGen.AutomatonTest do
         end
       end
     end
+
+    test "enforces exact boundary contexts across unions, scoped flags, consecutive lookbehinds, quantifiers, and \\Z" do
+      crlf_opts = Keyword.merge(default_opts([:multiline]), newline: :crlf)
+
+      for {pattern, opts} <- [
+            {"foo(?<=foo$)bar", crlf_opts},
+            {"foo(?<=foo(?=$))bar", default_opts()},
+            {"foo(?=(?m:^bar))bar", default_opts()},
+            {"foo(?=^bar|baz)bar", default_opts([:multiline])},
+            {"a(?=\\bb|\\Bc)b", default_opts()},
+            {"(?<=ab$)(?<=a!$)b", default_opts([:multiline, :dotall])},
+            {"(?=ab)(?:a$|b)", default_opts()},
+            {"(?=a)a(?<=b)", default_opts()},
+            {"(?=b)a(?<=ba)", default_opts()}
+          ] do
+        ast = pattern |> Tokenizer.tokenize() |> AST.parse()
+
+        assert {:error, :unsatisfiable} = Automaton.compile(ast, opts, false, false),
+               "expected #{inspect(pattern)} to be unsatisfiable"
+      end
+
+      for {pattern, regex, opts, anc_s, anc_e} <- [
+            {"foo(?<=foo$)\\r\\nbar", ~r/(*CRLF)foo(?<=foo$)\r\nbar/m, crlf_opts, false, false},
+            {"a*(?=^b|c)b", ~r/a*(?=^b|c)b/, default_opts(), false, false},
+            {"a(?:(?=^b)b|d)", ~r/a(?:(?=^b)b|d)/, default_opts(), false, false},
+            {"a(?:(?=\\bb)b|d)", ~r/a(?:(?=\bb)b|d)/, default_opts(), false, false},
+            {"(?:(?=a$)a|d)b", ~r/(?:(?=a$)a|d)b/, default_opts(), false, false},
+            {"(?:(?=a)a\\b)+", ~r/^(?:(?=a)a\b)+$/, default_opts(), true, true},
+            {"a\\Z(?=\\n)", ~r/a\Z(?=\n)/, default_opts(), false, false},
+            {"a\\Z\\n", ~r/a\Z\n/, default_opts(), false, false},
+            {"a(?<=\\Ba)b", ~r/a(?<=\Ba)b/, default_opts(), false, false},
+            {"\\R\\R", ~r/^\R\R$/, default_opts(), true, true}
+          ] do
+        ast = pattern |> Tokenizer.tokenize() |> AST.parse()
+        assert {:ok, dfa} = Automaton.compile(ast, opts, anc_s, anc_e)
+
+        for cps <- Enum.take(Automaton.to_stream_data(dfa, nil), 20) do
+          assert Regex.match?(regex, to_string(cps))
+        end
+      end
+    end
   end
 end

@@ -84,7 +84,10 @@ defmodule MoreStreamData.RegexGen.IntervalSet do
   """
   @spec minterms([t()]) :: [t()]
   def minterms(sets) when is_list(sets) do
-    non_empty = Enum.reject(sets, &empty?/1)
+    non_empty =
+      sets
+      |> Enum.reject(&empty?/1)
+      |> Enum.uniq()
 
     case non_empty do
       [] ->

@@ -21,7 +21,7 @@ defmodule MoreStreamData.RegexGen.Unicode do
   @chunks_key {__MODULE__, :utf8_chunks}
   @casefold_key {__MODULE__, :casefold}
 
-  # Assigned Unicode blocks scanned with PCRE2; uniform unassigned/PUA blocks are probed in O(1).
+  # Assigned Unicode blocks scanned with PCRE2; uniform unassigned/PUA/nonchar blocks are probed in O(1).
   @scan_ranges [
     {0x00, 0x7F, 1},
     {0x80, 0x7FF, 2},
@@ -30,17 +30,24 @@ defmodule MoreStreamData.RegexGen.Unicode do
     {0x10_000, 0x1F_FFF, 4},
     {0x20_000, 0x2F_FFF, 4},
     {0x30_000, 0x3F_FFF, 4},
-    {0xE0_000, 0xE0_FFF, 4},
-    {0xFF_FFE, 0xFF_FFF, 4},
-    {0x10F_FFE, 0x10F_FFF, 4}
+    {0xE0_000, 0xE0_FFF, 4}
   ]
 
-  @uniform_blocks [
-    {0x40_000, 0xDF_FFF},
-    {0xE1_000, 0xEF_FFF},
-    {0xF0_000, 0xFF_FFD},
-    {0x100_000, 0x10F_FFD}
-  ]
+  @uniform_blocks (for plane <- 0x4..0xD,
+                       block <- [
+                         {plane * 0x10_000, plane * 0x10_000 + 0xFFFD},
+                         {plane * 0x10_000 + 0xFFFE, plane * 0x10_000 + 0xFFFF}
+                       ] do
+                     block
+                   end) ++
+                    [
+                      {0xE1_000, 0xEF_FFD},
+                      {0xEF_FFE, 0xEF_FFF},
+                      {0xF0_000, 0xFF_FFD},
+                      {0xFF_FFE, 0xFF_FFF},
+                      {0x100_000, 0x10F_FFD},
+                      {0x10F_FFE, 0x10F_FFF}
+                    ]
 
   @spec ascii_all() :: IntervalSet.t()
   def ascii_all, do: @ascii_all

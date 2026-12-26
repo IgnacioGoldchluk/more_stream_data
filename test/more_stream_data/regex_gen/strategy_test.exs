@@ -5,7 +5,7 @@ defmodule MoreStreamData.RegexGen.StrategyTest do
   import ExUnit.CaptureIO
 
   alias MoreStreamData.Exceptions.UnsupportedToken
-  alias MoreStreamData.RegexGen.{CharClass, Strategy}
+  alias MoreStreamData.RegexGen.{CharClass, IntervalSet, Strategy, Unicode}
 
   describe "options validation" do
     test "raises on invalid character_set" do
@@ -258,56 +258,47 @@ defmodule MoreStreamData.RegexGen.StrategyTest do
 
     test "negative '\D' generates digits" do
       [str] = Strategy.from_regex(~r/^[^\D]{100}$/, []) |> Enum.take(1)
-      assert String.length(str) == 100
+      chars = to_charlist(str)
+      assert length(chars) == 100
 
       digits = Enum.to_list(?0..?9)
-
-      str
-      |> to_charlist()
-      |> Enum.each(fn char -> assert Enum.member?(digits, char) end)
+      Enum.each(chars, fn char -> assert Enum.member?(digits, char) end)
     end
 
     test "negative '\d' generates everything except digits" do
       [str] = Strategy.from_regex(~r/^[^\d]{100}$/, []) |> Enum.take(1)
-      assert String.length(str) == 100
+      chars = to_charlist(str)
+      assert length(chars) == 100
 
       digits = Enum.to_list(?0..?9)
-
-      str
-      |> to_charlist()
-      |> Enum.each(fn char -> refute Enum.member?(digits, char) end)
+      Enum.each(chars, fn char -> refute Enum.member?(digits, char) end)
     end
 
     test "negative literals" do
       [str] = Strategy.from_regex(~r/^[^abcdefghijklmnopqrstuvwxyz]{100}$/, []) |> Enum.take(1)
-      assert String.length(str) == 100
-      invalid_range = Enum.to_list(?a..?z)
+      chars = to_charlist(str)
+      assert length(chars) == 100
 
-      str
-      |> to_charlist()
-      |> Enum.each(fn char -> refute Enum.member?(invalid_range, char) end)
+      invalid_range = Enum.to_list(?a..?z)
+      Enum.each(chars, fn char -> refute Enum.member?(invalid_range, char) end)
     end
 
     test "negative spaces and blank does not contains spaces" do
       [str] = Strategy.from_regex(~r/^[^\s\h]{100}$/, []) |> Enum.take(1)
-      assert String.length(str) == 100
+      chars = to_charlist(str)
+      assert length(chars) == 100
 
       spaces = [?\r, ?\n, ?\t, ?\f, ?\v, 32]
-
-      str
-      |> to_charlist()
-      |> Enum.each(fn char -> refute Enum.member?(spaces, char) end)
+      Enum.each(chars, fn char -> refute Enum.member?(spaces, char) end)
     end
 
     test "negative non spaces and non blank only generates spaces and blank" do
       [str] = Strategy.from_regex(~r/^[^\S\H]{100}$/, []) |> Enum.take(1)
+      chars = to_charlist(str)
+      assert length(chars) == 100
 
-      assert String.length(str) == 100
       spaces = [?\r, ?\n, ?\t, ?\f, ?\v, 32]
-
-      str
-      |> to_charlist()
-      |> Enum.each(fn char -> assert Enum.member?(spaces, char) end)
+      Enum.each(chars, fn char -> assert Enum.member?(spaces, char) end)
     end
 
     test "negative word generates non word" do
@@ -930,6 +921,161 @@ defmodule MoreStreamData.RegexGen.StrategyTest do
 
       assert_raise ArgumentError, "character class matches no characters", fn ->
         Strategy.from_regex(~r/^[a-z]$/, alphabet: "012")
+      end
+    end
+
+    test "handles multiline strict anchors, fullmatch \\Z/backrefs, atomic \\R, tight boundary budgets, and plane noncharacters" do
+      for pattern <- [
+            ~r/^a(?<=\Aa)/m,
+            ~r/(?=a\z)a$/m,
+            ~r/a*(?=^b|c)b/,
+            ~r/a(?:(?=^b)b|d)/,
+            ~r/a(?:(?=\bb)b|d)/,
+            ~r/(?:(?=a$)a|d)b/,
+            ~r/^(?:(?=a)a\b)+$/,
+            ~r/a\Z(?=\n)/,
+            ~r/a\Z\n/,
+            ~r/a(?<=\Ba)b/,
+            ~r/(?=a)(?:a)?(?<=b)/,
+            ~r/^\R\R$/,
+            ~r/^\R\n$/,
+            ~r/(?i:\R)\Z/,
+            ~r/(*CRLF)\B\W(?s)a\Z/,
+            ~r/^\n(?:\B|\B)\z/ms,
+            ~r/(*ANY)^$$/ms,
+            ~r/^(?:(?:b|c))*$/mu,
+            ~r/(?>a|(b))(c)\2/,
+            ~r/(?>(?<x>a)|(?<y>b))(?<z>c)\k<z>/
+          ] do
+        for str <- Enum.take(Strategy.from_regex(pattern, []), 25) do
+          assert Regex.match?(pattern, str),
+                 "expected #{inspect(str)} to match #{inspect(pattern)}"
+        end
+      end
+
+      assert Enum.all?(
+               Enum.take(Strategy.from_regex(~r/(?=a)a\Z/, fullmatch?: true), 20),
+               &(&1 == "a")
+             )
+
+      for str <- Enum.take(Strategy.from_regex(~r/\B(a?)\g{-1}/, fullmatch?: true), 20) do
+        assert Regex.match?(~r/\A(?:\B(a?)\g{-1})\z/, str)
+      end
+
+      for str <- Enum.take(Strategy.from_regex(~r/\B[a-z]*[0-9]*a\B/, max_length: 3), 20) do
+        assert String.length(str) <= 3
+        assert Regex.match?(~r/\B[a-z]*[0-9]*a\B/, str)
+      end
+
+      for {pattern, max_len} <- [
+            {~r/\b\R\b/, 2},
+            {~r/\b(?:!|a{10})\b/, 2}
+          ] do
+        assert_raise ArgumentError, ~r/max_length=#{max_len}/, fn ->
+          Strategy.from_regex(pattern, max_length: max_len)
+        end
+      end
+
+      case :re.compile("\\p{NChar}", [:unicode, :ucp]) do
+        {:ok, _} ->
+          {:ok, set} = Unicode.property("NChar")
+          assert IntervalSet.member?(set, 0x4F_FFE)
+
+        {:error, _} ->
+          :ok
+      end
+    end
+
+    property "compositional differential fuzzing against PCRE2" do
+      atoms = [
+        "a",
+        "b",
+        "!",
+        "\\n",
+        "\\r\\n",
+        "\\d",
+        "\\w",
+        "\\W",
+        ".",
+        "[a-b]",
+        "\\R",
+        "ab",
+        "a!"
+      ]
+
+      lb_atoms = ["a", "b", "!", "a\\n", "a\\r\\n", "\\w", "\\W", "ab", "foo"]
+      anchors = ["", "^", "$", "\\A", "\\z", "\\Z", "\\b", "\\B"]
+
+      leaf_gen =
+        StreamData.one_of([
+          StreamData.member_of(atoms),
+          StreamData.member_of(anchors)
+        ])
+
+      piece_gen =
+        StreamData.one_of([
+          StreamData.member_of(atoms),
+          StreamData.member_of(anchors),
+          StreamData.map(leaf_gen, &"(?=#{&1})"),
+          StreamData.tuple(
+            {StreamData.member_of(["", "^", "\\b", "\\B", "\\A"]), StreamData.member_of(lb_atoms),
+             StreamData.member_of(["", "$", "\\b"])}
+          )
+          |> StreamData.map(fn {p, b, s} -> "(?<=#{p}#{b}#{s})" end),
+          StreamData.tuple({leaf_gen, leaf_gen})
+          |> StreamData.map(fn {b1, b2} -> "(?:#{b1}|#{b2})" end),
+          StreamData.tuple({
+            StreamData.member_of(["a", "b", "!", "\\w", "(?=a)a", "(?=a)a\\b", "\\R"]),
+            StreamData.member_of(["?", "*", "+", "{1,2}", "{0,2}"])
+          })
+          |> StreamData.map(fn {sub, q} -> "(?:#{sub})#{q}" end),
+          StreamData.tuple({StreamData.member_of(["i", "m", "-m", "s"]), leaf_gen})
+          |> StreamData.map(fn {fl, sub} -> "(?#{fl}:#{sub})" end)
+        ])
+
+      pattern_gen =
+        StreamData.tuple({
+          StreamData.member_of(["", "", "(*CRLF)", "(*ANYCRLF)", "(*CR)", "(*ANY)", "(*NUL)"]),
+          StreamData.member_of(["", "m", "i", "s", "im", "ms", "u"]),
+          StreamData.member_of(["", "^", "\\A", "\\b", "\\B"]),
+          StreamData.list_of(piece_gen, min_length: 1, max_length: 3),
+          StreamData.member_of(["", "$", "\\z", "\\Z", "\\b", "\\B"]),
+          StreamData.boolean(),
+          StreamData.member_of([nil, nil, 3, 5])
+        })
+
+      check all {verb, flags, lead, pieces, trail, fullmatch?, max_length} <- pattern_gen,
+                max_runs: 120 do
+        body_source = lead <> Enum.join(pieces) <> trail
+        source = verb <> body_source
+
+        with {:ok, regex} <- Regex.compile(source, flags) do
+          opts =
+            [fullmatch?: fullmatch?] ++
+              if(max_length, do: [max_length: max_length], else: [])
+
+          check_regex =
+            if fullmatch? do
+              Regex.compile!(verb <> "\\A(?:" <> body_source <> ")\\z", flags)
+            else
+              regex
+            end
+
+          try do
+            for str <- Enum.take(Strategy.from_regex(regex, opts), 8) do
+              assert Regex.match?(check_regex, str),
+                     "expected #{inspect(str)} to match #{inspect(check_regex)} (source=#{inspect(source)}, opts=#{inspect(opts)})"
+
+              if max_length do
+                assert String.length(str) <= max_length
+              end
+            end
+          rescue
+            ArgumentError -> :ok
+            MoreStreamData.Exceptions.UnsupportedToken -> :ok
+            StreamData.FilterTooNarrowError -> :ok
+          end
+        end
       end
     end
   end

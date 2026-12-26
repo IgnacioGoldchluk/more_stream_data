@@ -959,6 +959,34 @@ defmodule MoreStreamData.RegexGen.TokenizerTest do
       end
     end
 
+    test "atomic groups advance capture indices across discarded branches" do
+      assert matches_tokens(~r/(?>a|(b))(c)\2/, [
+               :lparen,
+               {:literal, ?a},
+               :rparen,
+               :concat,
+               {:capture_start, 2},
+               {:literal, ?c},
+               :rparen,
+               :concat,
+               {:backref, 2}
+             ])
+
+      assert matches_tokens(~r/(?>(?<x>a)|(?<y>b))(?<z>c)\k<z>/, [
+               :lparen,
+               {:capture_start, 1},
+               {:literal, ?a},
+               :rparen,
+               :rparen,
+               :concat,
+               {:capture_start, 3},
+               {:literal, ?c},
+               :rparen,
+               :concat,
+               {:backref, 3}
+             ])
+    end
+
     test "reject_non_ascii_byte_escapes option rejects non-ASCII hex and octal byte escapes" do
       for pattern <- ["\\xFF", "\\x{80}", "\\o{377}", "\\377"] do
         assert_raise ArgumentError, ~r/requires the \/u \(unicode\) modifier/, fn ->

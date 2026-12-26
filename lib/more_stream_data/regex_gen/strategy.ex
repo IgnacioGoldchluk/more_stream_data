@@ -36,8 +36,8 @@ defmodule MoreStreamData.RegexGen.Strategy do
     {gen, needs_filter?} = compile_strategy(ast, options, max_length)
 
     gen
-    |> apply_anchors(options)
-    |> filter_if_needed(non_tokens, needs_filter?, regex)
+    |> apply_anchors(options, contains_boundary?(ast))
+    |> filter_if_needed(non_tokens, needs_filter?, regex, source, stripped_source, options)
     |> filter_length(max_length)
   end
 
@@ -179,17 +179,19 @@ defmodule MoreStreamData.RegexGen.Strategy do
         compile_via_automaton(ast, options, max_length)
 
       has_backref?(ast) ->
-        validate_max_length!(ast, options, max_length)
-        gen = compile_with_backrefs(ast, options, max_length)
+        boundary_min = validate_max_length!(ast, options, max_length)
+        body_budget = subtract_budget(max_length, boundary_min)
+        gen = compile_with_backrefs(ast, options, body_budget)
         boundary_filter? = not is_nil(max_length) and contains_boundary?(ast)
         {gen, may_have_unset_backref?(ast) or boundary_filter?}
 
       true ->
-        validate_max_length!(ast, options, max_length)
+        boundary_min = validate_max_length!(ast, options, max_length)
+        body_budget = subtract_budget(max_length, boundary_min)
 
         gen =
           ast
-          |> from_ast(options, max_length)
+          |> from_ast(options, body_budget)
           |> StreamData.map(&to_string_and_metadata(&1, options))
 
         boundary_filter? = not is_nil(max_length) and contains_boundary?(ast)
@@ -197,26 +199,33 @@ defmodule MoreStreamData.RegexGen.Strategy do
     end
   end
 
-  defp compile_via_automaton(ast, options, max_length) do
-    {body_ast, outer_starts, outer_ends, la_starts, la_ends, start_wb, end_wb} =
-      strip_outer_markers(ast, options)
+  defp subtract_budget(nil, _extra), do: nil
+  defp subtract_budget(max_length, extra), do: max(0, max_length - extra)
 
-    body_meta =
-      build_metadata_from_resolved(outer_starts ++ outer_ends, start_wb, end_wb, options)
+  defp compile_via_automaton(ast, options, max_length) do
+    # Keep all word boundaries inside body_ast so Automaton handles them end-to-end
+    # (including interactions with inner anchors, lookarounds, and :max_length budgets).
+    {body_ast, outer_starts, outer_ends, la_starts, la_ends} =
+      strip_automaton_outer_anchors(ast, options)
+
+    body_meta = build_metadata_from_resolved(outer_starts ++ outer_ends, nil, nil, options)
 
     pad_meta =
       build_metadata_from_resolved(
         outer_starts ++ la_starts ++ outer_ends ++ la_ends,
-        start_wb,
-        end_wb,
+        nil,
+        nil,
         options
       )
-      |> lock_edge_padding_if_needed(body_ast)
+      |> lock_edge_padding_if_needed(body_ast, options)
 
     anc_s = body_meta.anchor_start? or body_meta.line_start?
-    anc_e = body_meta.anchor_end? or body_meta.line_end?
+    anc_e = body_meta.anchor_end? or body_meta.line_end? or body_meta.end_optional_newline?
 
-    case Automaton.compile(body_ast, options, anc_s, anc_e) do
+    {automaton_ast, pad_meta} =
+      wrap_unanchored_boundary_padding(body_ast, pad_meta, anc_s, anc_e, options)
+
+    case Automaton.compile(automaton_ast, options, anc_s, anc_e) do
       {:ok, dfa} ->
         gen =
           dfa
@@ -230,14 +239,15 @@ defmodule MoreStreamData.RegexGen.Strategy do
 
       {:error, :too_complex} ->
         fallback_ast = strip_lookarounds(ast)
-        validate_max_length!(fallback_ast, options, max_length)
+        boundary_min = validate_max_length!(fallback_ast, options, max_length)
+        body_budget = subtract_budget(max_length, boundary_min)
 
         gen =
           if has_backref?(fallback_ast) do
-            compile_with_backrefs(fallback_ast, options, max_length)
+            compile_with_backrefs(fallback_ast, options, body_budget)
           else
             fallback_ast
-            |> from_ast(options, max_length)
+            |> from_ast(options, body_budget)
             |> StreamData.map(&to_string_and_metadata(&1, options))
           end
 
@@ -245,43 +255,142 @@ defmodule MoreStreamData.RegexGen.Strategy do
     end
   end
 
-  defp lock_edge_padding_if_needed(meta, body_ast) do
-    lock_start? =
-      not meta.anchor_start? and not meta.line_start? and
-        (can_reach_start_anchor?(body_ast) or can_reach_start_boundary?(body_ast))
+  defp strip_automaton_outer_anchors(ast, options) do
+    has_la? = has_positive_lookaround?(ast) or has_compound_generic_newline?(ast)
+    {starts, ast1} = peel_leading_anchors(ast, options, has_la?)
+    {ends, ast2} = peel_trailing_anchors(ast1, options, has_la?)
+    la_starts = leading_lookbehind_anchors(ast2, options)
+    la_ends = trailing_lookahead_anchors(ast2, options)
+    {ast2, starts, ends, la_starts, la_ends}
+  end
 
-    lock_end? =
-      not meta.anchor_end? and not meta.line_end? and not meta.end_optional_newline? and
-        (can_reach_end_anchor?(body_ast) or can_reach_end_boundary?(body_ast))
+  defp wrap_unanchored_boundary_padding(body_ast, pad_meta, anc_s, anc_e, options) do
+    sigma_star = {:quantifier, :star, :greedy, :sigma}
+    crlf_bump? = options[:newline] in [:crlf, :anycrlf, :any]
 
+    {ast1, meta1} =
+      if not anc_s and can_reach_start_boundary?(body_ast) do
+        {prepend_sigma_star(body_ast, sigma_star, crlf_bump?), %{pad_meta | anchor_start?: true}}
+      else
+        {body_ast, pad_meta}
+      end
+
+    if not anc_e and can_reach_end_boundary?(body_ast) do
+      {append_sigma_star(ast1, sigma_star, crlf_bump?), %{meta1 | anchor_end?: true}}
+    else
+      {ast1, meta1}
+    end
+  end
+
+  defp prepend_sigma_star({:concat, parts}, sigma_star, true),
+    do: {:concat, [sigma_star, :match_start | parts]}
+
+  defp prepend_sigma_star({:concat, parts}, sigma_star, false),
+    do: {:concat, [sigma_star | parts]}
+
+  defp prepend_sigma_star(ast, sigma_star, true),
+    do: {:concat, [sigma_star, :match_start, ast]}
+
+  defp prepend_sigma_star(ast, sigma_star, false),
+    do: {:concat, [sigma_star, ast]}
+
+  defp append_sigma_star({:concat, parts}, sigma_star, true),
+    do: {:concat, parts ++ [:match_start, sigma_star]}
+
+  defp append_sigma_star({:concat, parts}, sigma_star, false),
+    do: {:concat, parts ++ [sigma_star]}
+
+  defp append_sigma_star(ast, sigma_star, true),
+    do: {:concat, [ast, :match_start, sigma_star]}
+
+  defp append_sigma_star(ast, sigma_star, false),
+    do: {:concat, [ast, sigma_star]}
+
+  defp lock_edge_padding_if_needed(meta, body_ast, options) do
     meta
-    |> then(&if(lock_start?, do: %{&1 | anchor_start?: true}, else: &1))
-    |> then(&if(lock_end?, do: %{&1 | anchor_end?: true}, else: &1))
+    |> lock_start_padding(body_ast, options)
+    |> lock_end_padding(body_ast, options)
+  end
+
+  defp lock_start_padding(meta, body_ast, options) do
+    cond do
+      contains_strict_start_anchor?(body_ast, options) ->
+        %{meta | anchor_start?: true, line_start?: false}
+
+      not meta.anchor_start? and not meta.line_start? and
+          (can_reach_start_anchor?(body_ast) or can_reach_start_boundary?(body_ast)) ->
+        %{meta | anchor_start?: true}
+
+      true ->
+        meta
+    end
+  end
+
+  defp lock_end_padding(meta, body_ast, options) do
+    cond do
+      contains_strict_end_anchor?(body_ast, options) ->
+        %{meta | anchor_end?: true, line_end?: false, end_optional_newline?: false}
+
+      not meta.anchor_end? and not meta.line_end? and not meta.end_optional_newline? and
+          (can_reach_end_anchor?(body_ast) or can_reach_end_boundary?(body_ast)) ->
+        %{meta | anchor_end?: true}
+
+      true ->
+        meta
+    end
   end
 
   defp strip_outer_markers(ast, options) do
-    keep_z? = has_positive_lookaround?(ast)
-    {starts, ast1} = peel_leading_anchors(ast, options)
-    {ends, ast2} = peel_trailing_anchors(ast1, options, keep_z?)
+    has_la? = has_positive_lookaround?(ast) or has_compound_generic_newline?(ast)
+    {starts, ast1} = peel_leading_anchors(ast, options, has_la?)
+    {ends, ast2} = peel_trailing_anchors(ast1, options, has_la?)
     la_starts = leading_lookbehind_anchors(ast2, options)
     la_ends = trailing_lookahead_anchors(ast2, options)
     meta_probe = build_metadata_from_resolved(starts ++ ends, nil, nil, options)
+    skip_wb? = has_la? or min_length(ast2) == 0
 
     {start_wb, ast3} =
-      if meta_probe.anchor_start? or meta_probe.line_start? do
-        {nil, ast2}
-      else
-        peel_leading_boundary(ast2)
-      end
+      maybe_peel_start_boundary(
+        ast2,
+        skip_wb? or meta_probe.anchor_start? or meta_probe.line_start?
+      )
 
     {end_wb, ast4} =
-      if meta_probe.anchor_end? or meta_probe.line_end? or meta_probe.end_optional_newline? do
-        {nil, ast3}
-      else
-        peel_trailing_boundary(ast3)
-      end
+      maybe_peel_end_boundary(
+        ast3,
+        skip_wb? or meta_probe.anchor_end? or meta_probe.line_end? or
+          meta_probe.end_optional_newline?
+      )
 
     {ast4, starts, ends, la_starts, la_ends, start_wb, end_wb}
+  end
+
+  defp maybe_peel_start_boundary(ast, true), do: {nil, ast}
+
+  defp maybe_peel_start_boundary(ast, false) do
+    case peel_leading_boundary(ast) do
+      {wb, rest} when not is_nil(wb) ->
+        if can_reach_start_anchor?(rest) or can_reach_start_boundary?(rest),
+          do: {nil, ast},
+          else: {wb, rest}
+
+      _ ->
+        {nil, ast}
+    end
+  end
+
+  defp maybe_peel_end_boundary(ast, true), do: {nil, ast}
+
+  defp maybe_peel_end_boundary(ast, false) do
+    case peel_trailing_boundary(ast) do
+      {wb, rest} when not is_nil(wb) ->
+        if can_reach_end_anchor?(rest) or can_reach_end_boundary?(rest),
+          do: {nil, ast},
+          else: {wb, rest}
+
+      _ ->
+        {nil, ast}
+    end
   end
 
   defp leading_lookbehind_anchors({:lookbehind, :positive, sub}, opts) do
@@ -310,23 +419,25 @@ defmodule MoreStreamData.RegexGen.Strategy do
 
   defp trailing_lookahead_anchors(_, _opts), do: []
 
-  defp peel_leading_anchors({:scoped_flags, on, off, sub}, opts) do
-    {anchors, rest} = peel_leading_anchors(sub, CharClass.apply_flags(opts, on, off))
+  defp peel_leading_anchors(ast, opts, keep_multiline? \\ false)
+
+  defp peel_leading_anchors({:scoped_flags, on, off, sub}, opts, keep_ml?) do
+    {anchors, rest} = peel_leading_anchors(sub, CharClass.apply_flags(opts, on, off), keep_ml?)
     {anchors, wrap_scoped(on, off, rest)}
   end
 
-  defp peel_leading_anchors({:capture, idx, sub}, opts) do
-    {anchors, rest} = peel_leading_anchors(sub, opts)
+  defp peel_leading_anchors({:capture, idx, sub}, opts, keep_ml?) do
+    {anchors, rest} = peel_leading_anchors(sub, opts, keep_ml?)
     {anchors, {:capture, idx, rest}}
   end
 
-  defp peel_leading_anchors({:concat, [first | tail]}, opts) do
-    case peel_leading_anchors(first, opts) do
+  defp peel_leading_anchors({:concat, [first | tail]}, opts, keep_ml?) do
+    case peel_leading_anchors(first, opts, keep_ml?) do
       {[], _} ->
         {[], {:concat, [first | tail]}}
 
       {a1, :empty} ->
-        {a2, rest} = peel_leading_anchors(rebuild_concat(tail), opts)
+        {a2, rest} = peel_leading_anchors(rebuild_concat(tail), opts, keep_ml?)
         {a1 ++ a2, rest}
 
       {a1, rest_first} ->
@@ -334,33 +445,41 @@ defmodule MoreStreamData.RegexGen.Strategy do
     end
   end
 
-  defp peel_leading_anchors(d, opts) when d in [:string_start, :line_start] do
+  defp peel_leading_anchors(:line_start, opts, true) do
+    if :multiline in opts[:regex_opts] do
+      {[], :line_start}
+    else
+      {[:string_start], :empty}
+    end
+  end
+
+  defp peel_leading_anchors(d, opts, _keep_ml?) when d in [:string_start, :line_start] do
     {[resolve_anchor(d, opts)], :empty}
   end
 
-  defp peel_leading_anchors(ast, _opts), do: {[], ast}
+  defp peel_leading_anchors(ast, _opts, _keep_ml?), do: {[], ast}
 
-  defp peel_trailing_anchors(ast, opts, keep_z? \\ false)
+  defp peel_trailing_anchors(ast, opts, keep_soft? \\ false)
 
-  defp peel_trailing_anchors({:scoped_flags, on, off, sub}, opts, keep_z?) do
-    {anchors, rest} = peel_trailing_anchors(sub, CharClass.apply_flags(opts, on, off), keep_z?)
+  defp peel_trailing_anchors({:scoped_flags, on, off, sub}, opts, keep_soft?) do
+    {anchors, rest} = peel_trailing_anchors(sub, CharClass.apply_flags(opts, on, off), keep_soft?)
     {anchors, wrap_scoped(on, off, rest)}
   end
 
-  defp peel_trailing_anchors({:capture, idx, sub}, opts, keep_z?) do
-    {anchors, rest} = peel_trailing_anchors(sub, opts, keep_z?)
+  defp peel_trailing_anchors({:capture, idx, sub}, opts, keep_soft?) do
+    {anchors, rest} = peel_trailing_anchors(sub, opts, keep_soft?)
     {anchors, {:capture, idx, rest}}
   end
 
-  defp peel_trailing_anchors({:concat, parts}, opts, keep_z?) do
+  defp peel_trailing_anchors({:concat, parts}, opts, keep_soft?) do
     {init, [last]} = Enum.split(parts, -1)
 
-    case peel_trailing_anchors(last, opts, keep_z?) do
+    case peel_trailing_anchors(last, opts, keep_soft?) do
       {[], _} ->
         {[], {:concat, parts}}
 
       {a1, :empty} ->
-        {a2, rest} = peel_trailing_anchors(rebuild_concat(init), opts, keep_z?)
+        {a2, rest} = peel_trailing_anchors(rebuild_concat(init), opts, keep_soft?)
         {a2 ++ a1, rest}
 
       {a1, rest_last} ->
@@ -371,12 +490,20 @@ defmodule MoreStreamData.RegexGen.Strategy do
   defp peel_trailing_anchors(:string_end_or_newline, _opts, true),
     do: {[], :string_end_or_newline}
 
-  defp peel_trailing_anchors(d, opts, _keep_z?)
+  defp peel_trailing_anchors(:line_end, opts, true) do
+    if :multiline in opts[:regex_opts] do
+      {[], :line_end}
+    else
+      {[:string_end], :empty}
+    end
+  end
+
+  defp peel_trailing_anchors(d, opts, _keep_soft?)
        when d in [:string_end, :string_end_or_newline, :line_end] do
     {[resolve_anchor(d, opts)], :empty}
   end
 
-  defp peel_trailing_anchors(ast, _opts, _keep_z?), do: {[], ast}
+  defp peel_trailing_anchors(ast, _opts, _keep_soft?), do: {[], ast}
 
   defp resolve_anchor(:line_start, opts) do
     if(:multiline in opts[:regex_opts], do: :multiline_start, else: :string_start)
@@ -449,8 +576,82 @@ defmodule MoreStreamData.RegexGen.Strategy do
 
   defp needs_automaton?(ast, options) do
     has_positive_lookaround?(ast) or
-      has_internal_anchor?(ast, false, false) or
-      has_internal_or_anchored_boundary?(ast, options)
+      has_compound_generic_newline?(ast) or
+      not simple_fast_path_anchors?(ast, options)
+  end
+
+  defp has_compound_generic_newline?(:generic_newline), do: false
+
+  defp has_compound_generic_newline?({:concat, parts}),
+    do: Enum.any?(parts, &contains_generic_newline?/1) and length(parts) > 1
+
+  defp has_compound_generic_newline?({:quantifier, _, _, sub}), do: contains_generic_newline?(sub)
+
+  defp has_compound_generic_newline?({:union, branches}),
+    do: Enum.any?(branches, &has_compound_generic_newline?/1)
+
+  defp has_compound_generic_newline?({:capture, _, sub}), do: has_compound_generic_newline?(sub)
+
+  defp has_compound_generic_newline?({:scoped_flags, _, _, sub}),
+    do: has_compound_generic_newline?(sub)
+
+  defp has_compound_generic_newline?(_), do: false
+
+  defp contains_generic_newline?(:generic_newline), do: true
+
+  defp contains_generic_newline?({:concat, parts}),
+    do: Enum.any?(parts, &contains_generic_newline?/1)
+
+  defp contains_generic_newline?({:union, branches}),
+    do: Enum.any?(branches, &contains_generic_newline?/1)
+
+  defp contains_generic_newline?({:quantifier, _, _, sub}), do: contains_generic_newline?(sub)
+  defp contains_generic_newline?({:capture, _, sub}), do: contains_generic_newline?(sub)
+  defp contains_generic_newline?({:scoped_flags, _, _, sub}), do: contains_generic_newline?(sub)
+  defp contains_generic_newline?(_), do: false
+
+  # The direct AST fast path is sound only when anchors/boundaries appear strictly at the
+  # outer edges of a top-level pattern without conflicting, nested, or nullable-boundary interactions.
+  defp simple_fast_path_anchors?(ast, options) do
+    if contains_anchor?(ast) or contains_boundary?(ast) do
+      check_outer_only_anchors(ast, options)
+    else
+      true
+    end
+  end
+
+  defp check_outer_only_anchors(ast, options) do
+    {leading, middle, trailing} = split_outer_delims(ast)
+
+    meta =
+      Metadata.new(leading ++ trailing, options[:regex_opts], fullmatch?: options[:fullmatch?])
+
+    {has_edge_wb?, inner} = pop_outer_boundaries(middle, meta)
+    inner_min = min_length(rebuild_concat(inner))
+    has_inner? = Enum.any?(inner, &(contains_anchor?(&1) or contains_boundary?(&1)))
+    empty_ml_z? = meta.line_start? and meta.end_optional_newline? and inner_min == 0
+
+    not has_inner? and not (has_edge_wb? and inner_min == 0) and not empty_ml_z?
+  end
+
+  defp pop_outer_boundaries(middle, meta) do
+    allow_start? = not (meta.anchor_start? or meta.line_start?)
+    allow_end? = not (meta.anchor_end? or meta.line_end? or meta.end_optional_newline?)
+    {first_wb, after_first} = pop_first_boundary(middle, allow_start?)
+    {last_wb, inner} = pop_last_boundary(after_first, allow_end?)
+    {first_wb != nil or last_wb != nil, inner}
+  end
+
+  defp split_outer_delims(ast) do
+    parts = if(match?({:concat, _}, ast), do: elem(ast, 1), else: [ast])
+    {leading, rest} = Enum.split_while(parts, &(&1 in [:line_start, :string_start]))
+
+    {trailing_rev, middle_rev} =
+      rest
+      |> Enum.reverse()
+      |> Enum.split_while(&(&1 in [:line_end, :string_end, :string_end_or_newline]))
+
+    {leading, Enum.reverse(middle_rev), Enum.reverse(trailing_rev)}
   end
 
   defp has_positive_lookaround?({:lookahead, :positive, _}), do: true
@@ -467,46 +668,6 @@ defmodule MoreStreamData.RegexGen.Strategy do
   defp has_positive_lookaround?({:scoped_flags, _, _, sub}), do: has_positive_lookaround?(sub)
   defp has_positive_lookaround?(_), do: false
 
-  defp has_internal_anchor?(tok, has_before?, _has_after?)
-       when tok in [:line_start, :string_start],
-       do: has_before?
-
-  defp has_internal_anchor?(tok, _has_before?, has_after?)
-       when tok in [:line_end, :string_end, :string_end_or_newline],
-       do: has_after?
-
-  defp has_internal_anchor?({:concat, parts}, has_before?, has_after?) do
-    parts
-    |> Enum.with_index()
-    |> Enum.any?(fn {part, idx} ->
-      before_part? = has_before? or Enum.any?(Enum.take(parts, idx), &can_consume_chars?/1)
-      after_part? = has_after? or Enum.any?(Enum.drop(parts, idx + 1), &can_consume_chars?/1)
-      has_internal_anchor?(part, before_part?, after_part?)
-    end)
-  end
-
-  defp has_internal_anchor?({:union, branches}, hb, ha),
-    do: Enum.any?(branches, &has_internal_anchor?(&1, hb, ha))
-
-  defp has_internal_anchor?({:quantifier, _, _, sub}, _hb, _ha), do: contains_anchor?(sub)
-  defp has_internal_anchor?({:capture, _, sub}, hb, ha), do: has_internal_anchor?(sub, hb, ha)
-
-  defp has_internal_anchor?({:scoped_flags, _, _, sub}, hb, ha),
-    do: has_internal_anchor?(sub, hb, ha)
-
-  defp has_internal_anchor?(_, _hb, _ha), do: false
-
-  defp can_consume_chars?(:empty), do: false
-  defp can_consume_chars?(tok) when tok in @delimiters or tok in @boundaries, do: false
-  defp can_consume_chars?({:lookahead, _, _}), do: false
-  defp can_consume_chars?({:lookbehind, _, _}), do: false
-  defp can_consume_chars?({:concat, parts}), do: Enum.any?(parts, &can_consume_chars?/1)
-  defp can_consume_chars?({:union, branches}), do: Enum.any?(branches, &can_consume_chars?/1)
-  defp can_consume_chars?({:capture, _, sub}), do: can_consume_chars?(sub)
-  defp can_consume_chars?({:scoped_flags, _, _, sub}), do: can_consume_chars?(sub)
-  defp can_consume_chars?({:quantifier, _, _, sub}), do: can_consume_chars?(sub)
-  defp can_consume_chars?(_), do: true
-
   defp contains_anchor?(tok) when tok in @delimiters, do: true
   defp contains_anchor?({:concat, parts}), do: Enum.any?(parts, &contains_anchor?/1)
   defp contains_anchor?({:union, branches}), do: Enum.any?(branches, &contains_anchor?/1)
@@ -514,42 +675,6 @@ defmodule MoreStreamData.RegexGen.Strategy do
   defp contains_anchor?({:capture, _, sub}), do: contains_anchor?(sub)
   defp contains_anchor?({:scoped_flags, _, _, sub}), do: contains_anchor?(sub)
   defp contains_anchor?(_), do: false
-
-  defp has_internal_or_anchored_boundary?(ast, options) do
-    if contains_boundary?(ast) do
-      case ast do
-        {:concat, parts} ->
-          {leading, rest} = Enum.split_while(parts, &(&1 in @delimiters))
-
-          {trailing_rev, middle_rev} =
-            rest |> Enum.reverse() |> Enum.split_while(&(&1 in @delimiters))
-
-          middle = Enum.reverse(middle_rev)
-
-          meta =
-            Metadata.new(leading ++ trailing_rev, options[:regex_opts],
-              fullmatch?: options[:fullmatch?]
-            )
-
-          anchored_start? = meta.anchor_start? or meta.line_start?
-          anchored_end? = meta.anchor_end? or meta.line_end?
-
-          {first_wb, after_first} = pop_first_boundary(middle, not anchored_start?)
-          {last_wb, inner} = pop_last_boundary(after_first, not anchored_end?)
-
-          conflicting_nullable? =
-            first_wb != nil and last_wb != nil and first_wb != last_wb and
-              min_length(rebuild_concat(inner)) == 0
-
-          conflicting_nullable? or Enum.any?(inner, &contains_boundary?/1)
-
-        _ ->
-          true
-      end
-    else
-      false
-    end
-  end
 
   defp pop_first_boundary([b | rest], true) when b in @boundaries, do: {b, rest}
   defp pop_first_boundary(list, _), do: {nil, list}
@@ -731,6 +856,59 @@ defmodule MoreStreamData.RegexGen.Strategy do
     pred.(part) or (min_length(part) == 0 and can_reach_prefix?(rest, pred))
   end
 
+  defp contains_strict_start_anchor?(:string_start, _opts), do: true
+  defp contains_strict_start_anchor?(:line_start, opts), do: :multiline not in opts[:regex_opts]
+
+  defp contains_strict_start_anchor?({:concat, parts}, opts),
+    do: Enum.any?(parts, &contains_strict_start_anchor?(&1, opts))
+
+  defp contains_strict_start_anchor?({:union, branches}, opts),
+    do: Enum.any?(branches, &contains_strict_start_anchor?(&1, opts))
+
+  defp contains_strict_start_anchor?({:quantifier, _, _, sub}, opts),
+    do: contains_strict_start_anchor?(sub, opts)
+
+  defp contains_strict_start_anchor?({:capture, _, sub}, opts),
+    do: contains_strict_start_anchor?(sub, opts)
+
+  defp contains_strict_start_anchor?({:scoped_flags, on, off, sub}, opts),
+    do: contains_strict_start_anchor?(sub, CharClass.apply_flags(opts, on, off))
+
+  defp contains_strict_start_anchor?({:lookahead, _, sub}, opts),
+    do: contains_strict_start_anchor?(sub, opts)
+
+  defp contains_strict_start_anchor?({:lookbehind, _, sub}, opts),
+    do: contains_strict_start_anchor?(sub, opts)
+
+  defp contains_strict_start_anchor?(_, _opts), do: false
+
+  defp contains_strict_end_anchor?(:string_end, _opts), do: true
+  defp contains_strict_end_anchor?(:string_end_or_newline, _opts), do: true
+  defp contains_strict_end_anchor?(:line_end, opts), do: :multiline not in opts[:regex_opts]
+
+  defp contains_strict_end_anchor?({:concat, parts}, opts),
+    do: Enum.any?(parts, &contains_strict_end_anchor?(&1, opts))
+
+  defp contains_strict_end_anchor?({:union, branches}, opts),
+    do: Enum.any?(branches, &contains_strict_end_anchor?(&1, opts))
+
+  defp contains_strict_end_anchor?({:quantifier, _, _, sub}, opts),
+    do: contains_strict_end_anchor?(sub, opts)
+
+  defp contains_strict_end_anchor?({:capture, _, sub}, opts),
+    do: contains_strict_end_anchor?(sub, opts)
+
+  defp contains_strict_end_anchor?({:scoped_flags, on, off, sub}, opts),
+    do: contains_strict_end_anchor?(sub, CharClass.apply_flags(opts, on, off))
+
+  defp contains_strict_end_anchor?({:lookahead, _, sub}, opts),
+    do: contains_strict_end_anchor?(sub, opts)
+
+  defp contains_strict_end_anchor?({:lookbehind, _, sub}, opts),
+    do: contains_strict_end_anchor?(sub, opts)
+
+  defp contains_strict_end_anchor?(_, _opts), do: false
+
   defp has_backref?({:backref, _}), do: true
   defp has_backref?({:concat, parts}), do: Enum.any?(parts, &has_backref?/1)
   defp has_backref?({:union, branches}), do: Enum.any?(branches, &has_backref?/1)
@@ -769,11 +947,11 @@ defmodule MoreStreamData.RegexGen.Strategy do
 
   # Max-length validation
 
-  defp validate_max_length!(_ast, _options, nil), do: :ok
+  defp validate_max_length!(_ast, _options, nil), do: 0
 
   defp validate_max_length!(ast, options, max_length) do
     {base_min, _caps} = min_length_caps(ast, %{})
-    boundary_min = min_boundary_extra(ast, options)
+    boundary_min = min_boundary_extra(ast, options, max_length)
     min_len = base_min + boundary_min
 
     if min_len > max_length do
@@ -781,7 +959,7 @@ defmodule MoreStreamData.RegexGen.Strategy do
             "max_length=#{max_length} but regex requires at least #{min_len} characters"
     end
 
-    :ok
+    boundary_min
   end
 
   defp min_length_caps(:empty, caps), do: {0, caps}
@@ -831,7 +1009,7 @@ defmodule MoreStreamData.RegexGen.Strategy do
 
   defp min_length_caps(_other, caps), do: {1, caps}
 
-  defp min_boundary_extra(ast, options) do
+  defp min_boundary_extra(ast, options, max_length) do
     {body, starts, ends, _la_s, _la_e, start_wb, end_wb} = strip_outer_markers(ast, options)
     meta = build_metadata_from_resolved(starts ++ ends, start_wb, end_wb, options)
 
@@ -839,14 +1017,14 @@ defmodule MoreStreamData.RegexGen.Strategy do
       boundary_min_for_edge(
         meta.start_boundary,
         meta.anchor_start? or meta.line_start?,
-        edge_word_class(body, :start, options)
+        edge_word_class(body, :start, options, max_length)
       )
 
     suf_extra =
       boundary_min_for_edge(
         meta.end_boundary,
         meta.anchor_end? or meta.line_end?,
-        edge_word_class(body, :end, options)
+        edge_word_class(body, :end, options, max_length)
       )
 
     pre_extra + suf_extra
@@ -858,33 +1036,49 @@ defmodule MoreStreamData.RegexGen.Strategy do
   defp boundary_min_for_edge(:non_word_boundary, false, :word), do: 1
   defp boundary_min_for_edge(_b, false, _cls), do: 0
 
-  defp edge_word_class({:literal, [cp | _]}, :start, opts), do: cp_word_class(cp, opts)
+  defp edge_word_class({:literal, [cp | _]}, :start, opts, _max), do: cp_word_class(cp, opts)
 
-  defp edge_word_class({:literal, cps}, :end, opts) when cps != [],
+  defp edge_word_class({:literal, cps}, :end, opts, _max) when cps != [],
     do: cp_word_class(List.last(cps), opts)
 
-  defp edge_word_class({:capture, _, sub}, side, opts), do: edge_word_class(sub, side, opts)
+  defp edge_word_class(:generic_newline, _side, _opts, _max), do: :non_word
 
-  defp edge_word_class({:scoped_flags, on, off, sub}, side, opts) do
-    edge_word_class(sub, side, CharClass.apply_flags(opts, on, off))
+  defp edge_word_class(:any_character, _side, opts, _max),
+    do: interval_word_class(CharClass.resolve(:any_character, opts), opts)
+
+  defp edge_word_class({:capture, _, sub}, side, opts, max),
+    do: edge_word_class(sub, side, opts, max)
+
+  defp edge_word_class({:scoped_flags, on, off, sub}, side, opts, max) do
+    edge_word_class(sub, side, CharClass.apply_flags(opts, on, off), max)
   end
 
-  defp edge_word_class({:concat, parts}, :start, opts) do
+  defp edge_word_class({:concat, parts}, :start, opts, max) do
     case Enum.find(parts, &(min_length(&1) > 0)) do
       nil -> :mixed
-      first -> edge_word_class(first, :start, opts)
+      first -> edge_word_class(first, :start, opts, max)
     end
   end
 
-  defp edge_word_class({:concat, parts}, :end, opts) do
+  defp edge_word_class({:concat, parts}, :end, opts, max) do
     case parts |> Enum.reverse() |> Enum.find(&(min_length(&1) > 0)) do
       nil -> :mixed
-      last -> edge_word_class(last, :end, opts)
+      last -> edge_word_class(last, :end, opts, max)
     end
   end
 
-  defp edge_word_class({:union, branches}, side, opts) do
-    classes = Enum.map(branches, &edge_word_class(&1, side, opts)) |> Enum.uniq()
+  defp edge_word_class({:union, branches}, side, opts, max) do
+    feasible =
+      if is_nil(max) do
+        branches
+      else
+        case Enum.filter(branches, &(min_length(&1) <= max)) do
+          [] -> branches
+          ok -> ok
+        end
+      end
+
+    classes = Enum.map(feasible, &edge_word_class(&1, side, opts, max)) |> Enum.uniq()
 
     case classes do
       [single] -> single
@@ -892,17 +1086,29 @@ defmodule MoreStreamData.RegexGen.Strategy do
     end
   end
 
-  defp edge_word_class({:quantifier, q, _, sub}, side, opts) when q == :plus do
-    edge_word_class(sub, side, opts)
+  defp edge_word_class({:quantifier, q, _, sub}, side, opts, max) when q == :plus do
+    edge_word_class(sub, side, opts, max)
   end
 
-  defp edge_word_class({:quantifier, {m, _}, _, sub}, side, opts) when m > 0 do
-    edge_word_class(sub, side, opts)
+  defp edge_word_class({:quantifier, {m, _}, _, sub}, side, opts, max) when m > 0 do
+    edge_word_class(sub, side, opts, max)
   end
 
-  defp edge_word_class(node, _side, opts)
-       when elem(node, 0) in [:meta_sequence, :character_class, :unicode_property, :posix_class] do
-    set = CharClass.resolve(node, opts)
+  defp edge_word_class(node, _side, opts, _max)
+       when is_tuple(node) and
+              elem(node, 0) in [
+                :meta_sequence,
+                :character_class,
+                :unicode_property,
+                :posix_class,
+                :range
+              ] do
+    interval_word_class(CharClass.resolve(node, opts), opts)
+  end
+
+  defp edge_word_class(_other, _side, _opts, _max), do: :mixed
+
+  defp interval_word_class(set, opts) do
     word_set = CharClass.word_set_raw(opts)
     has_word? = not IntervalSet.empty?(IntervalSet.intersection(set, word_set))
     has_non_word? = not IntervalSet.empty?(IntervalSet.difference(set, word_set))
@@ -913,8 +1119,6 @@ defmodule MoreStreamData.RegexGen.Strategy do
       _ -> :mixed
     end
   end
-
-  defp edge_word_class(_other, _side, _opts), do: :mixed
 
   defp cp_word_class(cp, opts) do
     if(CharClass.word_char?(cp, opts), do: :word, else: :non_word)
@@ -943,8 +1147,13 @@ defmodule MoreStreamData.RegexGen.Strategy do
   end
 
   defp from_ast({:union, branches}, opts, budget) do
-    branches
-    |> Enum.filter(&(min_length(&1) <= budget))
+    feasible =
+      case Enum.filter(branches, &(min_length(&1) <= budget)) do
+        [] -> [Enum.min_by(branches, &min_length/1)]
+        ok -> ok
+      end
+
+    feasible
     |> Enum.map(&from_ast(&1, opts, budget))
     |> StreamData.one_of()
   end
@@ -1078,7 +1287,10 @@ defmodule MoreStreamData.RegexGen.Strategy do
       if is_nil(budget) do
         branches
       else
-        Enum.filter(branches, &(min_length(&1) <= budget))
+        case Enum.filter(branches, &(min_length(&1) <= budget)) do
+          [] -> [Enum.min_by(branches, &min_length/1)]
+          ok -> ok
+        end
       end
 
     feasible
@@ -1321,16 +1533,36 @@ defmodule MoreStreamData.RegexGen.Strategy do
 
   # Anchor, newline mode, word boundary, and fullmatch prefix/suffix handling
 
-  defp build_pad_ctx(opts) do
-    %{
+  defp build_pad_ctx(opts, has_boundaries?) do
+    base = %{
       opts: opts,
       univ_char_gen: opts |> CharClass.universe() |> IntervalSet.to_stream_data(),
-      line_breaks: CharClass.line_breaks(opts)
+      line_breaks: CharClass.line_breaks(opts),
+      word_raw: nil,
+      word_gen: nil,
+      non_word_gen: nil
     }
+
+    if has_boundaries? do
+      word_set = CharClass.resolve({:meta_sequence, :word}, opts)
+      non_word_set = CharClass.resolve({:meta_sequence, :non_word}, opts)
+
+      %{
+        base
+        | word_raw: CharClass.word_set_raw(opts),
+          word_gen: maybe_interval_gen(word_set),
+          non_word_gen: maybe_interval_gen(non_word_set)
+      }
+    else
+      base
+    end
   end
 
-  defp apply_anchors(regex_metadata_gen, opts) do
-    pad_ctx = build_pad_ctx(opts)
+  defp maybe_interval_gen([]), do: nil
+  defp maybe_interval_gen(set), do: IntervalSet.to_stream_data(set)
+
+  defp apply_anchors(regex_metadata_gen, opts, has_boundaries?) do
+    pad_ctx = build_pad_ctx(opts, has_boundaries?)
 
     if is_nil(opts[:max_length]) do
       StreamData.bind(regex_metadata_gen, fn {str, metadata} ->
@@ -1350,6 +1582,39 @@ defmodule MoreStreamData.RegexGen.Strategy do
       empty_match_suffix(boundary, metadata, pad_ctx, nil)
     })
     |> StreamData.map(fn {prefix, suffix} -> prefix <> suffix end)
+  end
+
+  defp apply_unbounded_pair("", %Metadata{line_start?: true} = metadata, pad_ctx)
+       when metadata.line_end? or metadata.anchor_end? or metadata.end_optional_newline? do
+    # In PCRE2 /m mode, `^` does not match at EOF after a trailing newline, so an empty match
+    # anchored at line_start cannot have a non-empty prefix with an empty suffix.
+    {first_cp, last_cp} = {nil, nil}
+
+    StreamData.tuple({
+      to_prepend(metadata, first_cp, pad_ctx),
+      to_append(metadata, last_cp, pad_ctx)
+    })
+    |> StreamData.map(fn
+      {prefix, ""} when prefix != "" ->
+        if metadata.line_end? do
+          last_cp = if(String.ends_with?(prefix, "\r"), do: ?\r, else: nil)
+
+          case safe_append_breaks(pad_ctx, last_cp) do
+            [br | _] -> prefix <> br
+            [] -> ""
+          end
+        else
+          ""
+        end
+
+      {prefix, suffix} ->
+        if pad_ctx.opts[:newline] in [:anycrlf, :any] and String.ends_with?(prefix, "\r") and
+             String.starts_with?(suffix, "\n") do
+          prefix <> "\r" <> suffix
+        else
+          prefix <> suffix
+        end
+    end)
   end
 
   defp apply_unbounded_pair(str, metadata, pad_ctx) do
@@ -1392,12 +1657,37 @@ defmodule MoreStreamData.RegexGen.Strategy do
               to_prepend_bounded(metadata, first_cp, pad_ctx, chars_to_prepend),
               to_append_bounded(metadata, last_cp, pad_ctx, chars_to_append)
             })
-            |> StreamData.map(fn {prefix, suffix} -> prefix <> string <> suffix end)
+            |> StreamData.map(fn {prefix, suffix} ->
+              combine_bounded_empty_multiline(string, prefix, suffix, metadata, pad_ctx)
+            end)
           end)
         end
       end
     end)
   end
+
+  defp combine_bounded_empty_multiline("", prefix, "", %Metadata{line_start?: true} = meta, _ctx)
+       when prefix != "" and (meta.line_end? or meta.anchor_end? or meta.end_optional_newline?) do
+    ""
+  end
+
+  defp combine_bounded_empty_multiline(
+         "",
+         prefix,
+         suffix,
+         %Metadata{line_start?: true, line_end?: true},
+         pad_ctx
+       ) do
+    if pad_ctx.opts[:newline] in [:anycrlf, :any] and String.ends_with?(prefix, "\r") and
+         String.starts_with?(suffix, "\n") do
+      ""
+    else
+      prefix <> suffix
+    end
+  end
+
+  defp combine_bounded_empty_multiline(string, prefix, suffix, _meta, _ctx),
+    do: prefix <> string <> suffix
 
   defp apply_empty_bounded(metadata, pad_ctx, left_to_gen) do
     boundary = metadata.start_boundary || metadata.end_boundary
@@ -1425,22 +1715,19 @@ defmodule MoreStreamData.RegexGen.Strategy do
   defp empty_match_prefix(_b, _meta, _pad_ctx, 0), do: StreamData.constant("")
 
   defp empty_match_prefix(:word_boundary, _meta, pad_ctx, max) do
-    word_set = CharClass.resolve({:meta_sequence, :word}, pad_ctx.opts)
-
-    if IntervalSet.empty?(word_set) do
-      raise ArgumentError, "word boundary cannot be satisfied in active alphabet"
+    case pad_ctx.word_gen do
+      nil -> raise ArgumentError, "word boundary cannot be satisfied in active alphabet"
+      word_gen -> pad_prefix(pad_ctx, word_gen, max)
     end
-
-    pad_prefix(pad_ctx, word_set, max)
   end
 
   defp empty_match_prefix(:non_word_boundary, _meta, pad_ctx, max) do
-    non_word_set = CharClass.resolve({:meta_sequence, :non_word}, pad_ctx.opts)
+    case pad_ctx.non_word_gen do
+      nil ->
+        StreamData.constant("")
 
-    if IntervalSet.empty?(non_word_set) do
-      StreamData.constant("")
-    else
-      StreamData.one_of([StreamData.constant(""), pad_prefix(pad_ctx, non_word_set, max)])
+      non_word_gen ->
+        StreamData.one_of([StreamData.constant(""), pad_prefix(pad_ctx, non_word_gen, max)])
     end
   end
 
@@ -1450,12 +1737,12 @@ defmodule MoreStreamData.RegexGen.Strategy do
   defp empty_match_suffix(_b, _meta, _pad_ctx, 0), do: StreamData.constant("")
 
   defp empty_match_suffix(_b, _meta, pad_ctx, max) do
-    non_word_set = CharClass.resolve({:meta_sequence, :non_word}, pad_ctx.opts)
+    case pad_ctx.non_word_gen do
+      nil ->
+        StreamData.constant("")
 
-    if IntervalSet.empty?(non_word_set) do
-      StreamData.constant("")
-    else
-      StreamData.one_of([StreamData.constant(""), pad_suffix(pad_ctx, non_word_set, max)])
+      non_word_gen ->
+        StreamData.one_of([StreamData.constant(""), pad_suffix(pad_ctx, non_word_gen, max)])
     end
   end
 
@@ -1483,8 +1770,8 @@ defmodule MoreStreamData.RegexGen.Strategy do
   defp to_prepend(%Metadata{anchor_start?: true}, _first_cp, _pad_ctx),
     do: StreamData.constant("")
 
-  defp to_prepend(%Metadata{line_start?: true}, _first_cp, pad_ctx) do
-    case pad_ctx.line_breaks do
+  defp to_prepend(%Metadata{line_start?: true}, first_cp, pad_ctx) do
+    case safe_prepend_breaks(pad_ctx, first_cp) do
       [] ->
         StreamData.constant("")
 
@@ -1499,8 +1786,8 @@ defmodule MoreStreamData.RegexGen.Strategy do
     end
   end
 
-  defp to_prepend(%Metadata{start_boundary: nil}, _first_cp, pad_ctx),
-    do: universe_string(pad_ctx)
+  defp to_prepend(%Metadata{start_boundary: nil}, first_cp, pad_ctx),
+    do: safe_unanchored_prefix(universe_string(pad_ctx), first_cp, pad_ctx)
 
   defp to_prepend(%Metadata{start_boundary: boundary}, first_cp, pad_ctx) do
     boundary_prefix_gen(boundary, first_cp, pad_ctx, nil)
@@ -1511,8 +1798,8 @@ defmodule MoreStreamData.RegexGen.Strategy do
 
   defp to_prepend_bounded(_metadata, _first_cp, _pad_ctx, 0), do: StreamData.constant("")
 
-  defp to_prepend_bounded(%Metadata{line_start?: true}, _first_cp, pad_ctx, max) do
-    case pad_ctx.line_breaks do
+  defp to_prepend_bounded(%Metadata{line_start?: true}, first_cp, pad_ctx, max) do
+    case safe_prepend_breaks(pad_ctx, first_cp) do
       [] ->
         StreamData.constant("")
 
@@ -1527,28 +1814,40 @@ defmodule MoreStreamData.RegexGen.Strategy do
     end
   end
 
-  defp to_prepend_bounded(%Metadata{start_boundary: nil}, _first_cp, pad_ctx, max) do
-    universe_string(pad_ctx, max_length: max)
+  defp to_prepend_bounded(%Metadata{start_boundary: nil}, first_cp, pad_ctx, max) do
+    safe_unanchored_prefix(universe_string(pad_ctx, max_length: max), first_cp, pad_ctx)
   end
 
   defp to_prepend_bounded(%Metadata{start_boundary: boundary}, first_cp, pad_ctx, max) do
     boundary_prefix_gen(boundary, first_cp, pad_ctx, max)
   end
 
+  # Under CRLF/ANYCRLF/ANY newline modes, PCRE2's unanchored bumpalong never starts a match
+  # between \r and \n; strip trailing \r from random prefix when the match begins with \n.
+  defp safe_unanchored_prefix(gen, ?\n, pad_ctx) do
+    if pad_ctx.opts[:newline] in [:crlf, :anycrlf, :any] do
+      StreamData.map(gen, &String.trim_trailing(&1, "\r"))
+    else
+      gen
+    end
+  end
+
+  defp safe_unanchored_prefix(gen, _first_cp, _pad_ctx), do: gen
+
   # Append generators
 
   defp to_append(%Metadata{anchor_end?: true}, _last_cp, _pad_ctx),
     do: StreamData.constant("")
 
-  defp to_append(%Metadata{end_optional_newline?: true}, _last_cp, pad_ctx) do
-    case pad_ctx.line_breaks do
+  defp to_append(%Metadata{end_optional_newline?: true}, last_cp, pad_ctx) do
+    case safe_append_breaks(pad_ctx, last_cp) do
       [] -> StreamData.constant("")
       breaks -> StreamData.member_of(["" | breaks])
     end
   end
 
-  defp to_append(%Metadata{line_end?: true}, _last_cp, pad_ctx) do
-    case pad_ctx.line_breaks do
+  defp to_append(%Metadata{line_end?: true}, last_cp, pad_ctx) do
+    case safe_append_breaks(pad_ctx, last_cp) do
       [] ->
         StreamData.constant("")
 
@@ -1563,7 +1862,8 @@ defmodule MoreStreamData.RegexGen.Strategy do
     end
   end
 
-  defp to_append(%Metadata{end_boundary: nil}, _last_cp, pad_ctx), do: universe_string(pad_ctx)
+  defp to_append(%Metadata{end_boundary: nil}, last_cp, pad_ctx),
+    do: safe_unanchored_suffix(universe_string(pad_ctx), last_cp, pad_ctx)
 
   defp to_append(%Metadata{end_boundary: boundary}, last_cp, pad_ctx) do
     boundary_suffix_gen(boundary, last_cp, pad_ctx, nil)
@@ -1574,13 +1874,17 @@ defmodule MoreStreamData.RegexGen.Strategy do
 
   defp to_append_bounded(_metadata, _last_cp, _pad_ctx, 0), do: StreamData.constant("")
 
-  defp to_append_bounded(%Metadata{end_optional_newline?: true}, _last_cp, pad_ctx, max) do
-    valid = Enum.filter(pad_ctx.line_breaks, &(String.length(&1) <= max))
+  defp to_append_bounded(%Metadata{end_optional_newline?: true}, last_cp, pad_ctx, max) do
+    valid =
+      pad_ctx
+      |> safe_append_breaks(last_cp)
+      |> Enum.filter(&(String.length(&1) <= max))
+
     StreamData.member_of(["" | valid])
   end
 
-  defp to_append_bounded(%Metadata{line_end?: true}, _last_cp, pad_ctx, max) do
-    case pad_ctx.line_breaks do
+  defp to_append_bounded(%Metadata{line_end?: true}, last_cp, pad_ctx, max) do
+    case safe_append_breaks(pad_ctx, last_cp) do
       [] ->
         StreamData.constant("")
 
@@ -1595,13 +1899,45 @@ defmodule MoreStreamData.RegexGen.Strategy do
     end
   end
 
-  defp to_append_bounded(%Metadata{end_boundary: nil}, _last_cp, pad_ctx, max) do
-    universe_string(pad_ctx, max_length: max)
+  defp to_append_bounded(%Metadata{end_boundary: nil}, last_cp, pad_ctx, max) do
+    safe_unanchored_suffix(universe_string(pad_ctx, max_length: max), last_cp, pad_ctx)
   end
 
   defp to_append_bounded(%Metadata{end_boundary: boundary}, last_cp, pad_ctx, max) do
     boundary_suffix_gen(boundary, last_cp, pad_ctx, max)
   end
+
+  defp safe_unanchored_suffix(gen, ?\r, pad_ctx) do
+    if pad_ctx.opts[:newline] in [:crlf, :anycrlf, :any] do
+      StreamData.map(gen, &String.trim_leading(&1, "\n"))
+    else
+      gen
+    end
+  end
+
+  defp safe_unanchored_suffix(gen, _last_cp, _pad_ctx), do: gen
+
+  # In :anycrlf/:any modes, \r\n is an atomic newline: avoid joining a bare \r prefix with a
+  # leading \n (or a trailing \r with a bare \n suffix), which would invalidate ^ / $.
+  defp safe_prepend_breaks(pad_ctx, ?\n) do
+    if pad_ctx.opts[:newline] in [:anycrlf, :any] do
+      Enum.reject(pad_ctx.line_breaks, &(&1 == "\r"))
+    else
+      pad_ctx.line_breaks
+    end
+  end
+
+  defp safe_prepend_breaks(pad_ctx, _first_cp), do: pad_ctx.line_breaks
+
+  defp safe_append_breaks(pad_ctx, ?\r) do
+    if pad_ctx.opts[:newline] in [:anycrlf, :any] do
+      Enum.reject(pad_ctx.line_breaks, &(&1 == "\n"))
+    else
+      pad_ctx.line_breaks
+    end
+  end
+
+  defp safe_append_breaks(pad_ctx, _last_cp), do: pad_ctx.line_breaks
 
   # Boundary-aware prefix/suffix helpers
 
@@ -1611,30 +1947,41 @@ defmodule MoreStreamData.RegexGen.Strategy do
     do: universe_string(pad_ctx, max_length: max)
 
   defp boundary_prefix_gen(boundary, first_cp, pad_ctx, max) do
-    opts = pad_ctx.opts
-    is_w? = CharClass.word_char?(first_cp, opts)
+    is_w? = IntervalSet.member?(pad_ctx.word_raw, first_cp)
 
     need_word? =
       (boundary == :word_boundary and not is_w?) or
         (boundary == :non_word_boundary and is_w?)
 
-    adj_kind = if(need_word?, do: :word, else: :non_word)
-    adj_set = CharClass.resolve({:meta_sequence, adj_kind}, opts)
+    adj_gen = if(need_word?, do: pad_ctx.word_gen, else: pad_ctx.non_word_gen)
 
-    case {need_word?, IntervalSet.empty?(adj_set)} do
-      {true, true} ->
+    case {need_word?, adj_gen} do
+      {true, nil} ->
         raise ArgumentError, "word boundary cannot be satisfied in active alphabet"
 
-      {false, true} ->
+      {false, nil} ->
         StreamData.constant("")
 
-      {true, false} ->
-        pad_prefix(pad_ctx, adj_set, max)
+      {true, gen} ->
+        pad_prefix(pad_ctx, gen, max)
 
-      {false, false} ->
-        StreamData.one_of([StreamData.constant(""), pad_prefix(pad_ctx, adj_set, max)])
+      {false, gen} ->
+        prefix_gen = optional_boundary_prefix(pad_ctx, gen, max, first_cp)
+        StreamData.one_of([StreamData.constant(""), prefix_gen])
     end
   end
+
+  defp optional_boundary_prefix(pad_ctx, gen, max, ?\n) do
+    if pad_ctx.opts[:newline] in [:crlf, :anycrlf, :any] do
+      StreamData.map(pad_prefix(pad_ctx, gen, max), fn pre ->
+        if String.ends_with?(pre, "\r"), do: "", else: pre
+      end)
+    else
+      pad_prefix(pad_ctx, gen, max)
+    end
+  end
+
+  defp optional_boundary_prefix(pad_ctx, gen, max, _first_cp), do: pad_prefix(pad_ctx, gen, max)
 
   defp boundary_suffix_gen(_boundary, nil, pad_ctx, nil), do: universe_string(pad_ctx)
 
@@ -1642,52 +1989,46 @@ defmodule MoreStreamData.RegexGen.Strategy do
     do: universe_string(pad_ctx, max_length: max)
 
   defp boundary_suffix_gen(boundary, last_cp, pad_ctx, max) do
-    opts = pad_ctx.opts
-    is_w? = CharClass.word_char?(last_cp, opts)
+    is_w? = IntervalSet.member?(pad_ctx.word_raw, last_cp)
 
     need_word? =
       (boundary == :word_boundary and not is_w?) or
         (boundary == :non_word_boundary and is_w?)
 
-    adj_kind = if(need_word?, do: :word, else: :non_word)
-    adj_set = CharClass.resolve({:meta_sequence, adj_kind}, opts)
+    adj_gen = if(need_word?, do: pad_ctx.word_gen, else: pad_ctx.non_word_gen)
 
-    case {need_word?, IntervalSet.empty?(adj_set)} do
-      {true, true} ->
+    case {need_word?, adj_gen} do
+      {true, nil} ->
         raise ArgumentError, "word boundary cannot be satisfied in active alphabet"
 
-      {false, true} ->
+      {false, nil} ->
         StreamData.constant("")
 
-      {true, false} ->
-        pad_suffix(pad_ctx, adj_set, max)
+      {true, gen} ->
+        pad_suffix(pad_ctx, gen, max)
 
-      {false, false} ->
-        StreamData.one_of([StreamData.constant(""), pad_suffix(pad_ctx, adj_set, max)])
+      {false, gen} ->
+        StreamData.one_of([StreamData.constant(""), pad_suffix(pad_ctx, gen, max)])
     end
   end
 
-  defp pad_prefix(pad_ctx, adj_set, nil) do
-    StreamData.tuple({universe_string(pad_ctx), IntervalSet.to_stream_data(adj_set)})
+  defp pad_prefix(pad_ctx, adj_gen, nil) do
+    StreamData.tuple({universe_string(pad_ctx), adj_gen})
     |> StreamData.map(fn {pre, ch} -> pre <> <<ch::utf8>> end)
   end
 
-  defp pad_prefix(pad_ctx, adj_set, max) do
-    StreamData.tuple(
-      {universe_string(pad_ctx, max_length: max - 1), IntervalSet.to_stream_data(adj_set)}
-    )
+  defp pad_prefix(pad_ctx, adj_gen, max) do
+    StreamData.tuple({universe_string(pad_ctx, max_length: max - 1), adj_gen})
     |> StreamData.map(fn {pre, ch} -> pre <> <<ch::utf8>> end)
   end
 
-  defp pad_suffix(pad_ctx, adj_set, nil) do
-    StreamData.tuple({IntervalSet.to_stream_data(adj_set), universe_string(pad_ctx)})
+  defp pad_suffix(pad_ctx, adj_gen, nil) do
+    StreamData.tuple({adj_gen, universe_string(pad_ctx)})
     |> StreamData.map(fn {ch, suf} -> <<ch::utf8>> <> suf end)
   end
 
-  defp pad_suffix(pad_ctx, adj_set, max) do
-    StreamData.tuple(
-      {IntervalSet.to_stream_data(adj_set), universe_string(pad_ctx, max_length: max - 1)}
-    )
+  defp pad_suffix(pad_ctx, adj_gen, max) do
+    StreamData.tuple({adj_gen, universe_string(pad_ctx, max_length: max - 1)})
     |> StreamData.map(fn {ch, suf} -> <<ch::utf8>> <> suf end)
   end
 
@@ -1981,13 +2322,29 @@ defmodule MoreStreamData.RegexGen.Strategy do
     {Enum.map(non_tokens, fn {:non_token, val} -> val end), tokens}
   end
 
-  defp filter_if_needed(gen, non_tokens, force_filter?, regex) do
+  defp filter_if_needed(gen, non_tokens, force_filter?, regex, source, stripped_source, options) do
     supported_zwa = [:negative_lookahead, :negative_lookbehind]
 
     if force_filter? or Enum.any?(supported_zwa, &(&1 in non_tokens)) do
-      StreamData.filter(gen, fn str -> Regex.match?(regex, str) end)
+      match_regex = build_filter_regex(regex, source, stripped_source, options)
+      StreamData.filter(gen, fn str -> Regex.match?(match_regex, str) end)
     else
       gen
+    end
+  end
+
+  defp build_filter_regex(regex, source, stripped_source, options) do
+    if options[:fullmatch?] do
+      verb_len = byte_size(source) - byte_size(stripped_source)
+      raw_verbs = binary_part(source, 0, verb_len)
+      full_source = raw_verbs <> "\\A(?:" <> stripped_source <> ")\\z"
+
+      case Regex.compile(full_source, Regex.opts(regex)) do
+        {:ok, compiled} -> compiled
+        {:error, _} -> regex
+      end
+    else
+      regex
     end
   end
 

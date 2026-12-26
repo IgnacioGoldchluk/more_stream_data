@@ -238,7 +238,10 @@ defmodule MoreStreamData.RegexGen.Tokenizer do
 
   defp tokenize([?(, ??, ?> | rest], acc, st) do
     Logger.warning("atomic group found, values will be generated from the first pattern option")
-    tokenize(atomic_group(rest, ~c":?("), acc, st)
+    {first_branch, discarded, after_group} = atomic_group(rest, [])
+    discarded_caps = if(discarded == [], do: 0, else: analyze_pattern(discarded).total_captures)
+    next_st = push_paren(st, {:atomic_group, discarded_caps})
+    tokenize(first_branch ++ [?) | after_group], [:lparen | acc], next_st)
   end
 
   # Non-capture group
@@ -451,6 +454,10 @@ defmodule MoreStreamData.RegexGen.Tokenizer do
 
   defp close_paren(%{paren_stack: [{:branch_reset, _base, max_idx} | rest]} = st) do
     %{st | paren_stack: rest, next_capture: max(max_idx, st.next_capture)}
+  end
+
+  defp close_paren(%{paren_stack: [{:atomic_group, discarded_caps} | rest]} = st) do
+    %{st | paren_stack: rest, next_capture: st.next_capture + discarded_caps}
   end
 
   defp close_paren(%{paren_stack: [_ | rest]} = st), do: %{st | paren_stack: rest}
@@ -882,12 +889,6 @@ defmodule MoreStreamData.RegexGen.Tokenizer do
     }
   end
 
-  # Skip until the matching closing ')' of a discarded atomic branch
-  defp discard_zero_width_assertion(chars, depth, state) do
-    {_body, remaining} = discard_zero_width_assertion_with_body(chars, [], depth, state)
-    remaining
-  end
-
   defp discard_zero_width_assertion_with_body(chars, acc \\ [], depth \\ 0, state \\ :normal)
 
   defp discard_zero_width_assertion_with_body(chars, acc, depth, state) do
@@ -957,10 +958,13 @@ defmodule MoreStreamData.RegexGen.Tokenizer do
             atomic_group(rest, [?( | acc], depth + 1, :normal)
 
           [?| | rest] when depth == 0 ->
-            Enum.reverse([?) | acc]) ++ discard_zero_width_assertion(rest, 0, :normal)
+            {discarded, after_group} =
+              discard_zero_width_assertion_with_body(rest, [], 0, :normal)
+
+            {Enum.reverse(acc), discarded, after_group}
 
           [?) | rest] when depth == 0 ->
-            Enum.reverse([?) | acc]) ++ rest
+            {Enum.reverse(acc), [], rest}
 
           [?) | rest] ->
             atomic_group(rest, [?) | acc], depth - 1, :normal)
