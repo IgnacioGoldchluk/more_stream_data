@@ -1,16 +1,14 @@
 defmodule MoreStreamData.Exceptions.UnsupportedToken do
   defexception [:token]
 
-  defp name("(?="), do: "positive lookahead"
-  defp name("(?<="), do: "positive lookbehind"
-  defp name("(?P="), do: "recursive reference"
+  defp name("(?P=" <> _), do: "recursive or forward reference"
   defp name("(*" <> _), do: "PCRE verb / newline mode setting"
   defp name("(?" <> _), do: "unsupported group or inline modifier"
-  defp name("\\k"), do: "recursive reference"
-  defp name("\\g"), do: "recursive reference"
-  defp name(<<?\\, d>>) when d in ?1..?9, do: "recursive reference"
-  defp name("\\b"), do: "word boundary"
-  defp name("\\B"), do: "non-word boundary"
+  defp name("\\k" <> _), do: "recursive or forward reference"
+  defp name("\\g" <> _), do: "recursive or forward reference"
+  defp name("\\p" <> _), do: "unknown Unicode property"
+  defp name("\\P" <> _), do: "unknown Unicode property"
+  defp name(<<?\\, d>>) when d in ?1..?9, do: "recursive or forward reference"
   defp name(<<_low::utf8, ?-, _high::utf8>>), do: "character range in wrong order"
   defp name(<<?\\, _::utf8>>), do: "unknown escaped symbol"
   defp name(_), do: "unsupported token"

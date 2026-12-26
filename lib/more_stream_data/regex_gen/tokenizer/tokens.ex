@@ -22,5 +22,11 @@ defmodule MoreStreamData.RegexGen.Tokenizer.Tokens do
   def quantifier_mode_greedy, do: :greedy
   def quantifier_mode_possessive, do: :possessive
 
-  def delimiters, do: [:line_start, :line_end, :string_start, :string_end]
+  def delimiters do
+    [:line_start, :line_end, :string_start, :string_end, :string_end_or_newline]
+  end
+
+  def boundaries do
+    [:word_boundary, :non_word_boundary]
+  end
 end

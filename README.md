@@ -121,16 +121,22 @@ Refer to the [Documentation](https://more-stream-data.hexdocs.pm/MoreStreamData.
 
 ## Regex Support
 
-`from_regex/2` is useful for many validation-style regexes, especially anchored ASCII patterns. Supported features include:
+`from_regex/2` compiles regular expressions constructively into `StreamData` generators with native shrinking, optional exact matching (`fullmatch?: true`), custom `:alphabet` constraints, and `:max_length` budget propagation. Supported features include:
 
-- literals, concatenation, alternation, groups, character classes, ranges, and common repetition operators
-- `\d`, `\D`, `\w`, `\W`, `\s`, `\S`, blank and vertical-space classes
-- anchors such as `^`, `$`, `\A`, and `\z`
-- case-insensitive, extended, dotall, multiline, firstline, ungreedy, and export modifiers where they affect generated strings
-- negative lookahead and negative lookbehind
-- hex escapes such as `\xHH` and `\x{HHH}`
+- literals, concatenation, alternation, capturing/non-capturing/named (`(?<name>...)`, `(?P<name>...)`, `(?'name'...)`) and branch-reset (`(?|...)`) groups, character classes, ranges, POSIX classes (`[[:alpha:]]`, `[[:^digit:]]`), and repetition operators (greedy, lazy, and possessive)
+- `\d`, `\D`, `\w`, `\W`, `\s`, `\S`, horizontal/vertical space (`\h`, `\H`, `\v`, `\V`), and generic newline (`\R`)
+- full Unicode mode (`/u`, `(*UTF)`, `(*UCP)`), Unicode property escapes (`\p{...}`, `\P{...}`, `\pL`), and Unicode case folding (`/iu`)
+- anchors (`^`, `$`, `\A`, `\z`, `\Z`) including mid-pattern multiline anchors, and word boundaries (`\b`, `\B`)
+- regex modifiers (`/i`, `/x`, `/s`, `/m`, `/f`, `/U`, `/u`), standalone and scoped inline flags (`(?i)`, `(?-m)`, `(?i:...)`, `(?^...)`), and PCRE newline mode settings (`(*LF)`, `(*CR)`, `(*CRLF)`, `(*ANYCRLF)`, `(*ANY)`, `(*NUL)`, `(*BSR_ANYCRLF)`, `(*BSR_UNICODE)`, and `:re` `{:newline, ...}` options)
+- positive lookahead (`(?=...)`) and positive lookbehind (`(?<=...)`) via symbolic NFA/DFA product intersection (including chained multi-lookahead patterns), as well as negative lookahead (`(?!...)`) and negative lookbehind (`(?<!...)`)
+- non-recursive capture-group backreferences (`\1`–`\9`, `\k<name>`, `\k'name'`, `\k{name}`, `(?P=name)`, `\g1`, `\g{1}`, `\g{-1}`, `\g<name>`)
+- hex escapes (`\xHH`, `\x{HHH}`), octal escapes (`\012`, `\100`, `\o{...}`), control escapes (`\cX`), `\Q...\E` literal quoting, and inline comments (`(?#...)`)
 
-Some regex features are not implemented yet, including word boundaries, positive lookahead, positive lookbehind, Unicode mode, and newline mode settings such as `(*ANYCRLF)`.
+Remaining limitations:
+
+- recursive patterns and subroutines (`(?R)`, `(?1)`, `\g{0}`), conditional subpatterns (`(?(...)...|...)`), forward or self-referential backreferences, and PCRE backtracking control verbs (`(*PRUNE)`, `(*SKIP)`, `(*FAIL)`, etc.) are not supported and raise `MoreStreamData.Exceptions.UnsupportedToken`
+- atomic groups (`(?>...)`) emit a warning and generate from their first branch
+- patterns without `/u` generate single-byte ASCII (`0..127`) so outputs remain valid UTF-8 strings matching PCRE2 byte semantics; raw non-UTF-8 byte generation is not supported
 
 
 The project aims to port useful strategies from [Python Hypothesis](https://hypothesis.readthedocs.io/en/latest/) to Elixir ecosystem.

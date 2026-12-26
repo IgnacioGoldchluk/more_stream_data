@@ -795,52 +795,133 @@ defmodule MoreStreamData.RegexGen.TokenizerTest do
     end
   end
 
+  describe "newly supported constructs" do
+    test "tokenizes positive lookahead and positive lookbehind" do
+      assert matches_tokens(~r/a(?=b)c/, [
+               {:literal, ?a},
+               :concat,
+               {:lookahead_start, :positive},
+               {:literal, ?b},
+               :rparen,
+               :concat,
+               {:literal, ?c}
+             ])
+
+      assert matches_tokens(~r/a(?<=b)c/, [
+               {:literal, ?a},
+               :concat,
+               {:lookbehind_start, :positive},
+               {:literal, ?b},
+               :rparen,
+               :concat,
+               {:literal, ?c}
+             ])
+    end
+
+    test "tokenizes word boundaries, \\Z, \\R, and Unicode properties" do
+      assert matches_tokens(~r/\b\w+\B\Z/, [
+               :word_boundary,
+               :concat,
+               {:meta_sequence, :word},
+               {:quantifier, :plus, :greedy},
+               :concat,
+               :non_word_boundary,
+               :concat,
+               :string_end_or_newline
+             ])
+
+      assert matches_tokens(~r/\R\p{L}\P{Nd}\pL[\p{Greek}]/, [
+               :generic_newline,
+               :concat,
+               {:unicode_property, :positive, "L"},
+               :concat,
+               {:unicode_property, :negative, "Nd"},
+               :concat,
+               {:unicode_property, :positive, "L"},
+               :concat,
+               {:character_class, :positive, [{:unicode_property, :positive, "Greek"}]}
+             ])
+    end
+
+    test "tokenizes non-recursive backreferences and capture groups" do
+      assert matches_tokens(~r/(\d+)\1/, [
+               {:capture_start, 1},
+               {:meta_sequence, :digit},
+               {:quantifier, :plus, :greedy},
+               :rparen,
+               :concat,
+               {:backref, 1}
+             ])
+
+      assert matches_tokens(~r/(?<a>\d+)\k<a>/, [
+               {:capture_start, 1},
+               {:meta_sequence, :digit},
+               {:quantifier, :plus, :greedy},
+               :rparen,
+               :concat,
+               {:backref, 1}
+             ])
+
+      assert matches_tokens(~r/(?P<x>a)(?P=x)/, [
+               {:capture_start, 1},
+               {:literal, ?a},
+               :rparen,
+               :concat,
+               {:backref, 1}
+             ])
+
+      assert matches_tokens(~r/(a)\g{1}\g{-1}/, [
+               {:capture_start, 1},
+               {:literal, ?a},
+               :rparen,
+               :concat,
+               {:backref, 1},
+               :concat,
+               {:backref, 1}
+             ])
+    end
+
+    test "tokenizes inline flags and strips supported leading PCRE verbs" do
+      assert matches_tokens(~r/(?i:ab)/, [
+               {:scoped_flags_start, [:caseless], []},
+               {:literal, ?a},
+               :concat,
+               {:literal, ?b},
+               :rparen
+             ])
+
+      assert matches_tokens(~r/a(?i)b|c/, [
+               {:literal, ?a},
+               :concat,
+               {:scoped_flags_start, [:caseless], []},
+               {:literal, ?b},
+               :rparen,
+               :union,
+               {:scoped_flags_start, [:caseless], []},
+               {:literal, ?c},
+               :rparen
+             ])
+
+      assert matches_tokens("(*ANYCRLF)ab", [{:literal, ?a}, :concat, {:literal, ?b}])
+    end
+  end
+
   describe "unsupported options" do
-    test "positive lookahead raises" do
-      pattern = ~r/a(?=b)c/ |> Regex.source()
-
-      assert_raise UnsupportedToken, "Unsupported token '(?=' (positive lookahead)", fn ->
-        Tokenizer.tokenize(pattern)
+    test "recursive and forward references raise UnsupportedToken" do
+      for pat <- ["(a\\1)", "\\1", "(?<a>\\k<b>)(?<b>x)", "(\\g{0})", "(?P=missing)"] do
+        assert_raise UnsupportedToken, ~r/recursive or forward reference/, fn ->
+          Tokenizer.tokenize(pat)
+        end
       end
     end
 
-    test "positive lookbehind raises" do
-      pattern = ~r/a(?<=b)c/ |> Regex.source()
-
-      assert_raise UnsupportedToken, "Unsupported token '(?<=' (positive lookbehind)", fn ->
-        Tokenizer.tokenize(pattern)
-      end
-    end
-
-    test "recursive references raises" do
-      for pat <- [~r/(\d+)\1/, ~r/(\d+)\g1/, ~r/(?<a>\d+)\k<a>/, ~r/(?<a>\d+)\k{a}/] do
-        assert_raise UnsupportedToken,
-                     ~r/Unsupported token '\\[1|g|k]' \(recursive reference\)/,
-                     fn -> Tokenizer.tokenize(Regex.source(pat)) end
-      end
-    end
-
-    test "word boundary '\\b' and '\\B' raise" do
-      assert_raise UnsupportedToken, "Unsupported token '\\b' (word boundary)", fn ->
-        Tokenizer.tokenize(~r/[a-z]\b[a-z]+/ |> Regex.source())
-      end
-
-      assert_raise UnsupportedToken, "Unsupported token '\\B' (non-word boundary)", fn ->
-        Tokenizer.tokenize(~r/[a-z]\B[a-z]+/ |> Regex.source())
-      end
-    end
-
-    test "inline modifiers, PCRE verbs, and Python backreferences raise UnsupportedToken" do
+    test "unsupported groups and PCRE backtracking verbs raise UnsupportedToken" do
       assert_raise UnsupportedToken, ~r/unsupported group or inline modifier/, fn ->
-        Tokenizer.tokenize("(?i)abc")
+        Tokenizer.tokenize("(?R)")
       end
 
       assert_raise UnsupportedToken, ~r/PCRE verb \/ newline mode setting/, fn ->
-        Tokenizer.tokenize("(*ANYCRLF)abc")
-      end
-
-      assert_raise UnsupportedToken, ~r/recursive reference/, fn ->
-        Tokenizer.tokenize("(?P<x>a)(?P=x)")
+        Tokenizer.tokenize("(*PRUNE)abc")
       end
     end
 

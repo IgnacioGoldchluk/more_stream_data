@@ -972,15 +972,22 @@ defmodule MoreStreamData do
 
   ## Options
   - `:character_set` - (`:printable | :all`) if set to `:printable` only
-  printable characters are generated, otherwise every character in the ASCII extended
-  range 0-255 can be generated. Defaults to `:all`
+  printable characters are generated, otherwise all valid characters in the active encoding
+  (ASCII `0..127` by default, or all valid Unicode scalar values under `/u` / `(*UTF)`) can
+  be generated. Defaults to `:all`
+  - `:fullmatch?` - (`t:boolean/0`) when `true`, generates strings that match the pattern in
+  their entirety without prepending or appending unanchored surrounding text (equivalent to
+  anchoring with `\\A...\\z`). Defaults to `false`
+  - `:alphabet` - (`t:String.t/0 | Range.t() | [char() | String.t()] | MapSet.t()`) restricts
+  character classes, `.`, meta sequences, and unanchored padding to the intersection with the
+  provided set of characters. Defaults to `nil` (no additional restriction)
   - `:max_length` - (`t:pos_integer/0`) the maximum string length. Minimum length
   validation counts regex codepoints while generated outputs are bounded by `String.length/1`
   (grapheme count).
 
   Keep in mind that passing `:max_length` might cause the function to raise. The option
   is simply a "hint" to improve the generation of new values. For example,
-  `MoreStreamData.from_regex(~r/^\d{10,15}$/, max_length: 8)` raises because the regex cannot
+  `MoreStreamData.from_regex(~r/^\\d{10,15}$/, max_length: 8)` raises because the regex cannot
   generate strings of the specified `:min_length`. Rely on `:max_length` as last resort only when
   the length of the total string cannot be encoded as part of the regex pattern.
 

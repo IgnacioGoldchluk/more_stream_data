@@ -1,5 +1,15 @@
 ## Unreleased
 
+### New features
+- `from_regex/2`:
+    - Add `fullmatch?: boolean()` option (default `false`) to match the full string without unanchored prefix/suffix padding (mirroring Hypothesis's `fullmatch=True`)
+    - Add `:alphabet` option (`String.t()`, `Range.t()`, list, or `MapSet`) to constrain generated characters across classes, `.`, meta sequences, and unanchored padding
+    - Add full Unicode mode (`/u`, `(*UTF)`, `(*UCP)`) with tiered `IntervalSet` sampling, Unicode property escapes (`\p{...}`, `\P{...}`, `\pL`), `:ucp` POSIX/meta classes, and PCRE2 single-codepoint Unicode case folding (`/iu`)
+    - Add constructive positive lookahead (`(?=...)`) and positive lookbehind (`(?<=...)`) support powered by a symbolic NFA/DFA product intersection engine (`MoreStreamData.RegexGen.Automaton`), statically detecting unsatisfiable intersections and avoiding filter retries on multi-lookahead patterns
+    - Add word boundaries (`\b`, `\B`) for leading, trailing, internal, and Unicode `:ucp` patterns
+    - Add non-recursive capture-group backreferences (`\1`–`\9`, `\k<name>`, `\k'name'`, `\k{name}`, `(?P=name)`, `\g1`, `\g{1}`, `\g{-1}`, `\g<name>`) and branch reset groups (`(?|...)`)
+    - Add standalone and scoped inline flags (`(?i)`, `(?-m)`, `(?i:...)`, `(?s:...)`, `(?x:...)`, `(?^...)`), end-of-string-or-newline anchor `\Z`, generic newline `\R`, and PCRE newline mode settings (`(*LF)`, `(*CR)`, `(*CRLF)`, `(*ANYCRLF)`, `(*ANY)`, `(*NUL)`, `(*BSR_ANYCRLF)`, `(*BSR_UNICODE)`, and `:re` `{:newline, ...}` options)
+
 ### Fixes
 - `decimal/1`:
     - Fix bounded `[min, max]` generation to cover full fractional precision within the interval instead of only low coefficients
@@ -41,11 +51,12 @@
     - Fix `AST.merge_concat/2` tuple pattern so literals collapse after anchors and meta sequences
     - Fix `:max_length` validation for exact quantifiers `{m}`, multi-part concatenations, infeasible union branch pruning, zero-minimum quantifiers (`(a?){5}`), and direct bounded prefix/suffix generation under `:max_length`
     - Validate `:character_set` option upfront (`:all` or `:printable`)
-    - Support Python-style named groups `(?P<name>...)` and raise `UnsupportedToken` cleanly for inline modifiers, PCRE verbs, `\B`, and non-ASCII invalid ranges/escapes
-    - Emit a warning when the unsupported `/u` modifier is used
+    - Fix non-`/u` UTF-8 soundness by restricting non-`/u` character alphabets (`.`, `\D`, `\S`, `\H`, `\V`, `\W`, negative classes) to single-byte ASCII (`0..127`) so generated strings match PCRE2 byte semantics
+    - Fix mid-pattern anchors (`a\n^b/m`, `a$\nb/m`, `(*CRLF)a\r\n^b/m`) and detect statically unsatisfiable anchors (`a^b`, `a$b`, `a\Ab`, `a\zb`) upfront
+    - Support Python-style (`(?P<name>...)`) and single-quoted (`(?'name'...)`) named groups, and raise `UnsupportedToken` cleanly for unsupported groups, PCRE backtracking verbs, recursive/forward references, and non-ASCII invalid ranges/escapes
 
 ### Internal
-- Precompute complement codepoint sets at compile time in `MoreStreamData.RegexGen.Strategy` to avoid per-character `StreamData.filter/2` and `MapSet` allocations
+- Adopt `MoreStreamData.RegexGen.IntervalSet` (with proportional frequency weighting for positive character classes like `[a-z0-9_]` and Hypothesis-style tiered Unicode sampling), lazy `:persistent_term`-cached `MoreStreamData.RegexGen.Unicode` PCRE2 property/casefold tables, shared `MoreStreamData.RegexGen.CharClass` resolution, and `MoreStreamData.RegexGen.Automaton` symbolic NFA/DFA compilation
 - Precompile IANA special IP ranges and use bitstring matching in `ip_address/1`
 - Replace regex compilation in `MoreStreamData.Domain.label_gen/1` with direct `StreamData` combinators, precompute TLD length buckets at compile time, use lightweight ASCII byte recasing for TLDs in `MoreStreamData.Domain.domain_gen/1`, cap label count in `domain/1`, and remove redundant domain filtering in `email/1`
 - Flatten regex `:concat` and `:union` AST nodes to n-ary lists for uniform union sampling and linear concatenation, and propagate `:max_length` length budgets through `Strategy`

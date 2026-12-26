@@ -4,7 +4,8 @@ defmodule MoreStreamData.RegexGen.StrategyTest do
 
   import ExUnit.CaptureIO
 
-  alias MoreStreamData.RegexGen.Strategy
+  alias MoreStreamData.Exceptions.UnsupportedToken
+  alias MoreStreamData.RegexGen.{CharClass, Strategy}
 
   describe "options validation" do
     test "raises on invalid character_set" do
@@ -521,6 +522,307 @@ defmodule MoreStreamData.RegexGen.StrategyTest do
           ] do
         for str <- Enum.take(Strategy.from_regex(pattern, []), 10) do
           assert Regex.match?(pattern, str)
+        end
+      end
+    end
+  end
+
+  describe "fullmatch? and alphabet options" do
+    test "validates fullmatch? and alphabet options" do
+      assert_raise ArgumentError, ~r/fullmatch\? must be a boolean/, fn ->
+        Strategy.from_regex(~r/abc/, fullmatch?: :yes)
+      end
+
+      assert_raise ArgumentError, ~r/alphabet/, fn ->
+        Strategy.from_regex(~r/abc/, alphabet: "")
+      end
+
+      assert_raise ArgumentError, ~r/alphabet/, fn ->
+        Strategy.from_regex(~r/abc/, alphabet: [])
+      end
+
+      assert_raise ArgumentError, ~r/alphabet/, fn ->
+        Strategy.from_regex(~r/abc/, alphabet: 123)
+      end
+
+      assert_raise ArgumentError, ~r/alphabet contains no valid characters/, fn ->
+        Strategy.from_regex(~r/./, alphabet: "é")
+      end
+    end
+
+    property "fullmatch?: true matches entire string without surrounding noise" do
+      pattern = ~r/[A-Z]{3}-\d{4}/
+      anchored = ~r/\A[A-Z]{3}-\d{4}\z/
+
+      check all str <- Strategy.from_regex(pattern, fullmatch?: true) do
+        assert Regex.match?(anchored, str)
+        assert String.length(str) == 8
+      end
+    end
+
+    property "fullmatch?: true overrides multiline and \\Z trailing newlines" do
+      check all s1 <- Strategy.from_regex(~r/^abc$/m, fullmatch?: true),
+                s2 <- Strategy.from_regex(~r/abc\Z/, fullmatch?: true) do
+        assert s1 == "abc"
+        assert s2 == "abc"
+      end
+    end
+
+    property "alphabet constrains generated characters across classes, dots, and padding" do
+      check all s1 <- Strategy.from_regex(~r/^[a-z0-9]+$/, alphabet: "ab12"),
+                s2 <- Strategy.from_regex(~r/^.+$/, alphabet: ?x..?z),
+                s3 <- Strategy.from_regex(~r/ab/, alphabet: MapSet.new(["a", "b", "c"])),
+                s4 <- Strategy.from_regex(~r/^\p{L}+$/u, alphabet: ["a", "é", "Ω"]) do
+        assert Regex.match?(~r/^[ab12]+$/, s1)
+        assert Regex.match?(~r/^[xyz]+$/, s2)
+        assert Regex.match?(~r/^[abc]*ab[abc]*$/, s3)
+        assert Regex.match?(~r/^[aéΩ]+$/u, s4)
+      end
+    end
+  end
+
+  describe "non-/u single-byte UTF-8 soundness" do
+    property "default character_set: :all generates valid matching strings for '.', \\D, \\S, \\H, \\V, \\W" do
+      for pattern <- [~r/^.$/, ~r/^\D$/, ~r/^\S$/, ~r/^\H$/, ~r/^\V$/, ~r/^\W$/] do
+        check all str <- Strategy.from_regex(pattern, []) do
+          assert Regex.match?(pattern, str)
+          assert byte_size(str) == 1
+        end
+      end
+    end
+  end
+
+  describe "Unicode mode (/u, :ucp, \\p{...}, /iu)" do
+    property "supports /u, (*UTF)(*UCP), \\p{...}/\\P{...}, POSIX under :ucp, and /iu case folding" do
+      patterns = [
+        ~r/^.+$/u,
+        ~r/^\w+$/u,
+        ~r/^\d+$/u,
+        ~r/^\s+$/u,
+        ~r/^\h+$/u,
+        ~r/^\v+$/u,
+        ~r/^\p{L}+$/u,
+        ~r/^\p{Nd}+$/u,
+        ~r/^\p{Greek}+$/u,
+        ~r/^\pL+$/u,
+        ~r/^\P{ASCII}+$/u,
+        ~r/^[\p{Lu}\d]+$/u,
+        ~r/^[[:alpha:]]+$/u,
+        ~r/^[^a-z]$/iu,
+        ~r/(*UTF)(*UCP)^\w+$/
+      ]
+
+      for pattern <- patterns do
+        check all str <- Strategy.from_regex(pattern, []) do
+          assert String.valid?(str)
+          assert Regex.match?(pattern, str)
+        end
+      end
+    end
+
+    test "Unicode /iu expands non-ASCII casefold equivalents accurately" do
+      for {pattern, expected_variants} <- [
+            {~r/^é$/iu, ["é", "É"]},
+            {~r/^ß$/iu, ["ß", "ẞ"]},
+            {~r/^k$/iu, ["k", "K", "\u212A"]},
+            {~r/^s$/iu, ["s", "S", "\u017F"]}
+          ] do
+        samples = Strategy.from_regex(pattern, []) |> Enum.take(40)
+        assert Enum.all?(samples, &Regex.match?(pattern, &1))
+        assert Enum.any?(samples, &(&1 in expected_variants))
+      end
+    end
+
+    test ":unicode without :ucp keeps \\d ASCII while allowing Unicode '.'" do
+      digits_re = Regex.compile!("^\\d+$", [:unicode])
+
+      for str <- Enum.take(Strategy.from_regex(digits_re, []), 25) do
+        assert Regex.match?(digits_re, str)
+        assert Regex.match?(~r/^[0-9]+$/, str)
+      end
+    end
+
+    test "unknown Unicode property raises UnsupportedToken" do
+      assert_raise UnsupportedToken, ~r/unknown Unicode property/, fn ->
+        CharClass.resolve(
+          {:unicode_property, :positive, "NotARealProp"},
+          character_set: :all,
+          regex_opts: [:unicode]
+        )
+      end
+    end
+  end
+
+  describe "newline modes, \\Z, and \\R" do
+    property "handles (*LF), (*CR), (*CRLF), (*ANYCRLF), (*ANY), (*NUL), :newline opts, \\Z, and \\R" do
+      patterns = [
+        ~r/^a\Z/,
+        ~r/(*LF)^.+$/m,
+        ~r/(*CR)^.+$/m,
+        ~r/(*CRLF)^.+$/m,
+        ~r/(*ANYCRLF)^.+$/m,
+        ~r/(*ANY)^.+$/m,
+        ~r/(*NUL)^.+$/m,
+        ~r/(*CRLF)^a\Z/,
+        ~r/(*CR)^a\Z/,
+        ~r/(*NUL)^a\Z/,
+        ~r/^\R$/,
+        ~r/(*BSR_ANYCRLF)^\R$/,
+        ~r/^\R$/u,
+        Regex.compile!("^a.+b$", [{:newline, :anycrlf}, :multiline])
+      ]
+
+      for pattern <- patterns do
+        check all str <- Strategy.from_regex(pattern, []) do
+          assert Regex.match?(pattern, str)
+        end
+      end
+    end
+  end
+
+  describe "inline flags and mid-pattern anchors" do
+    property "supports standalone and scoped inline flags (?i), (?m), (?s), (?x), (?^...), and (?|...)" do
+      patterns = [
+        ~r/^(?i)abc$/,
+        ~r/^a(?i)b|c$/,
+        ~r/^(?i)a(?-i)b|c$/,
+        ~r/^(a(?i)b)c$/,
+        ~r/^(?i:abc)def$/,
+        ~r/^(?-i:abc)def$/i,
+        ~r/^(?s:.)$/,
+        ~r/^(?-s:.)$/s,
+        ~r/(?m)^abc$/,
+        ~r/(?-m)^abc$/m,
+        ~r/(?x) a b # comment\n c/,
+        ~r/^(?-x:a b) c$/x,
+        ~r/^(?^:abc)$/i,
+        ~r/^(?|(a)|(b))$/
+      ]
+
+      for pattern <- patterns do
+        check all str <- Strategy.from_regex(pattern, []) do
+          assert Regex.match?(pattern, str)
+        end
+      end
+    end
+
+    property "supports mid-pattern anchors in multiline mode" do
+      for pattern <- [~r/a\n^b/m, ~r/a$\nb/m, ~r/^a\n^b$/m, ~r/(*CRLF)a\r\n^b/m, ~r/(?m)a\n^b/] do
+        check all str <- Strategy.from_regex(pattern, []) do
+          assert Regex.match?(pattern, str)
+        end
+      end
+    end
+
+    test "raises ArgumentError for statically unsatisfiable mid-pattern anchors" do
+      for pattern <- [~r/a^b/, ~r/a$b/, ~r/a\Ab/, ~r/a\zb/] do
+        assert_raise ArgumentError, ~r/cannot match any string/, fn ->
+          Strategy.from_regex(pattern, [])
+        end
+      end
+    end
+  end
+
+  describe "word boundaries (\\b and \\B)" do
+    property "generates matching strings for leading, trailing, internal, and Unicode boundaries" do
+      patterns = [
+        ~r/\bword\b/,
+        ~r/\b\d{4}\b/,
+        ~r/^\b\w+\b$/,
+        ~r/\w+\b\W+/,
+        ~r/^\w+\b\s+\b\w+$/,
+        ~r/\Bfoo\B/,
+        ~r/^\w\B\w$/,
+        ~r/^(?:a|!)\b\w$/,
+        ~r/^a?\bb?$/,
+        ~r/\b!$/,
+        ~r/^\b\w+\b$/u
+      ]
+
+      for pattern <- patterns do
+        check all str <- Strategy.from_regex(pattern, []) do
+          assert Regex.match?(pattern, str)
+        end
+      end
+    end
+
+    test "raises ArgumentError for statically unsatisfiable word boundaries" do
+      for pattern <- [~r/^\b$/, ~r/^\w\b\w$/, ~r/^\b!$/] do
+        assert_raise ArgumentError, ~r/cannot match any string/, fn ->
+          Strategy.from_regex(pattern, [])
+        end
+      end
+    end
+  end
+
+  describe "capture-group backreferences" do
+    property "generates matching strings for numeric, named, relative, caseless, and branch-reset backrefs" do
+      patterns = [
+        ~r/^(\w+)-\1$/,
+        ~r/^(?<tag>[a-z]+)>\k<tag>$/,
+        ~r/^(?P<x>\d+):(?P=x)$/,
+        ~r/^(?'q'['"])[a-z]+\k'q'$/,
+        ~r/^(\d+)\g{1}$/,
+        ~r/^(\d+)(\w+)\g{-1}\g{-2}$/,
+        ~r/^([a-z])\1$/i,
+        ~r/^(a)?\1$/,
+        ~r/^(?|(\d+)|([a-z]+))-\1$/
+      ]
+
+      for pattern <- patterns do
+        check all str <- Strategy.from_regex(pattern, []) do
+          assert Regex.match?(pattern, str)
+        end
+      end
+    end
+  end
+
+  describe "positive lookahead and positive lookbehind" do
+    property "generates matching strings constructively for chained password-validator lookaheads" do
+      pattern = ~r/^(?=.*[A-Z])(?=.*[a-z])(?=.*\d)(?=.*[!@#$%^&*])[A-Za-z\d!@#$%^&*]{8,16}$/
+
+      check all str <- Strategy.from_regex(pattern, max_length: 12) do
+        assert String.length(str) in 8..12
+        assert Regex.match?(pattern, str)
+      end
+    end
+
+    property "supports trailing/internal lookahead, leading/internal lookbehind, and combined patterns" do
+      patterns = [
+        ~r/foo(?=bar)/,
+        ~r/foo(?=bar)b/,
+        ~r/foo(?=b)bar/,
+        ~r/foo(?=bar$)/,
+        ~r/^(?=a$)a$/,
+        ~r/^(?=.*\bfoo\b)[a-z ]{5,10}$/,
+        ~r/^(?i:(?=a)[A-Z])$/,
+        ~r/(?<=\$)\d+/,
+        ~r/(?<=foo|bar)\d+/,
+        ~r/(?<=^foo)\d+/,
+        ~r/^\w+(?<=ing)$/,
+        ~r/^[a-z]{4,8}(?<=ed|ing)$/,
+        ~r/b(?<=ab)c/,
+        ~r/(?<=@)[a-z]+(?=\.com)/,
+        ~r/^(?=.*[A-Z])(?=.*\d)[A-Za-z\d]{6,10}(?<=!|\d)$/
+      ]
+
+      for pattern <- patterns do
+        check all str <- Strategy.from_regex(pattern, []) do
+          assert Regex.match?(pattern, str)
+        end
+      end
+    end
+
+    test "raises ArgumentError for statically unsatisfiable lookarounds" do
+      for pattern <- [
+            ~r/^foo(?=bar)$/,
+            ~r/^(?=a)b$/,
+            ~r/^(?=a$)ab$/,
+            ~r/foo(?=bar)baz/,
+            ~r/^a(?<=b)$/
+          ] do
+        assert_raise ArgumentError, ~r/cannot match any string/, fn ->
+          Strategy.from_regex(pattern, [])
         end
       end
     end

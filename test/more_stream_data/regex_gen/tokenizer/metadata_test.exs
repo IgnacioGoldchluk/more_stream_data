@@ -35,5 +35,23 @@ defmodule MoreStreamData.RegexGen.Tokenizer.MetadataTest do
     test "sets anchor_stat? if regex contains 'firstline' modifier" do
       assert %Metadata{anchor_start?: true} = Metadata.new([], [:firstline])
     end
+
+    test "sets anchor_start? and anchor_end? when fullmatch?: true" do
+      assert %Metadata{
+               anchor_start?: true,
+               anchor_end?: true,
+               line_start?: false,
+               line_end?: false,
+               end_optional_newline?: false
+             } = Metadata.new([:line_start, :line_end], [:multiline], fullmatch?: true)
+    end
+
+    test "sets end_optional_newline? for \\Z when not fullmatch?" do
+      assert %Metadata{anchor_end?: false, end_optional_newline?: true} =
+               Metadata.new([:string_end_or_newline], [])
+
+      assert %Metadata{anchor_end?: true, end_optional_newline?: false} =
+               Metadata.new([:string_end_or_newline], [], fullmatch?: true)
+    end
   end
 end

@@ -78,6 +78,31 @@ defmodule MoreStreamData.RegexGen.ASTTest do
       assert matches_ast(~r/a()b/, {:literal, ~c"ab"})
       assert matches_ast(~r/()/, :empty)
     end
+
+    test "parses scoped inline flags, captures, backrefs, lookarounds, boundaries, and \\p" do
+      assert matches_ast(~r/(?i:ab)/, {:scoped_flags, [:caseless], [], {:literal, ~c"ab"}})
+
+      assert matches_ast(
+               ~r/(a)\1/,
+               {:concat, [{:capture, 1, {:literal, ~c"a"}}, {:backref, 1}]}
+             )
+
+      assert matches_ast(
+               ~r/a(?=b)/,
+               {:concat, [{:literal, ~c"a"}, {:lookahead, :positive, {:literal, ~c"b"}}]}
+             )
+
+      assert matches_ast(
+               ~r/(?<=a)b/,
+               {:concat, [{:lookbehind, :positive, {:literal, ~c"a"}}, {:literal, ~c"b"}]}
+             )
+
+      assert matches_ast(
+               ~r/\b\p{L}\Z/,
+               {:concat,
+                [:word_boundary, {:unicode_property, :positive, "L"}, :string_end_or_newline]}
+             )
+    end
   end
 
   defp matches_ast(pattern, expected) do

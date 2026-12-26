@@ -2,20 +2,32 @@ defmodule MoreStreamData.RegexGen.AST do
   @moduledoc false
   alias MoreStreamData.RegexGen.Tokenizer
 
-  @delimiters [:line_start, :line_end, :string_start, :string_end]
+  @delimiters [:line_start, :line_end, :string_start, :string_end, :string_end_or_newline]
+  @boundaries [:word_boundary, :non_word_boundary]
 
   @type ast ::
           {:literal, list(non_neg_integer())}
           | Tokenizer.character_class()
           | {:concat, [ast()]}
           | {:union, [ast()]}
+          | {:capture, pos_integer(), ast()}
+          | {:backref, pos_integer()}
+          | {:scoped_flags, [atom()], [atom()], ast()}
+          | {:lookahead, :positive, ast()}
+          | {:lookbehind, :positive, ast()}
           | :empty
           | :any_character
+          | :generic_newline
+          | :word_boundary
+          | :non_word_boundary
           | :line_start
           | :line_end
           | :string_start
           | :string_end
+          | :string_end_or_newline
           | Tokenizer.meta_sequence()
+          | Tokenizer.unicode_property()
+          | Tokenizer.posix_class()
           | {:quantifier, Tokenizer.special_quantifier() | Tokenizer.range_quantifier(),
              :greedy | :lazy | :possessive, ast()}
 
@@ -37,21 +49,24 @@ defmodule MoreStreamData.RegexGen.AST do
     if operand?(token) do
       {[token | output_queue], operator_stack}
     else
-      case token do
-        {:quantifier, range, kind} ->
-          [expr | rest] = output_queue
-          {[{:quantifier, range, kind, expr} | rest], operator_stack}
-
-        :lparen ->
-          {output_queue, [:lparen | operator_stack]}
-
-        :rparen ->
-          reduce_until_lparen(output_queue, operator_stack)
-
-        op when op in [:union, :concat] ->
-          push_operator(op, output_queue, operator_stack)
-      end
+      handle_operator_token(token, output_queue, operator_stack)
     end
+  end
+
+  defp handle_operator_token({:quantifier, range, kind}, [expr | rest], operator_stack) do
+    {[{:quantifier, range, kind, expr} | rest], operator_stack}
+  end
+
+  defp handle_operator_token(:rparen, output_queue, operator_stack) do
+    reduce_until_group_start(output_queue, operator_stack)
+  end
+
+  defp handle_operator_token(op, output_queue, operator_stack) when op in [:union, :concat] do
+    push_operator(op, output_queue, operator_stack)
+  end
+
+  defp handle_operator_token(group_open, output_queue, operator_stack) do
+    {output_queue, [group_open | operator_stack]}
   end
 
   defp push_operator(operator, output_queue, operator_stack) do
@@ -60,27 +75,37 @@ defmodule MoreStreamData.RegexGen.AST do
   end
 
   defp reduce_operators(output_queue, [] = stack, _op), do: {output_queue, stack}
-  defp reduce_operators(output_queue, [:lparen | _] = stack, _op), do: {output_queue, stack}
 
   defp reduce_operators(output_queue, [top | rest] = operator_stack, incoming_op) do
-    if precedence(top) >= precedence(incoming_op) do
+    if not group_opener?(top) and precedence(top) >= precedence(incoming_op) do
       reduce_operators(apply_operator(top, output_queue), rest, incoming_op)
     else
       {output_queue, operator_stack}
     end
   end
 
-  # Everything that came before `:lparen` became a single expression
-  defp reduce_until_lparen(output_queue, [:lparen | rest]), do: {output_queue, rest}
+  defp reduce_until_group_start(output_queue, [:lparen | rest]), do: {output_queue, rest}
 
-  defp reduce_until_lparen(output_queue, [op | rest] = _operator_stack) do
-    reduce_until_lparen(apply_operator(op, output_queue), rest)
+  defp reduce_until_group_start([expr | q_rest], [{:capture_start, idx} | s_rest]) do
+    {[{:capture, idx, expr} | q_rest], s_rest}
   end
 
-  # Since they are pushed in reverse order, we have the "right" side first. For example
-  # "abc" gets pushed as [a] -> [b,a] -> [c,b,a] therefore the right side is the top element
-  # This is not important for :union since it's commutative, but :concat must preserve the
-  # correct order
+  defp reduce_until_group_start([expr | q_rest], [{:scoped_flags_start, on, off} | s_rest]) do
+    {[{:scoped_flags, on, off, expr} | q_rest], s_rest}
+  end
+
+  defp reduce_until_group_start([expr | q_rest], [{:lookahead_start, kind} | s_rest]) do
+    {[{:lookahead, kind, expr} | q_rest], s_rest}
+  end
+
+  defp reduce_until_group_start([expr | q_rest], [{:lookbehind_start, kind} | s_rest]) do
+    {[{:lookbehind, kind, expr} | q_rest], s_rest}
+  end
+
+  defp reduce_until_group_start(output_queue, [op | rest]) do
+    reduce_until_group_start(apply_operator(op, output_queue), rest)
+  end
+
   defp apply_operator(:concat, [right, left | rest]), do: [{:concat, {left, right}} | rest]
   defp apply_operator(:union, [right, left | rest]), do: [{:union, {left, right}} | rest]
 
@@ -117,6 +142,25 @@ defmodule MoreStreamData.RegexGen.AST do
     {:quantifier, val, type, normalize(subpattern)}
   end
 
+  defp normalize({:capture, idx, subpattern}) do
+    {:capture, idx, normalize(subpattern)}
+  end
+
+  defp normalize({:scoped_flags, on, off, subpattern}) do
+    case normalize(subpattern) do
+      :empty -> :empty
+      norm -> {:scoped_flags, on, off, norm}
+    end
+  end
+
+  defp normalize({:lookahead, kind, subpattern}) do
+    {:lookahead, kind, normalize(subpattern)}
+  end
+
+  defp normalize({:lookbehind, kind, subpattern}) do
+    {:lookbehind, kind, normalize(subpattern)}
+  end
+
   defp normalize(other), do: other
 
   defp flatten_concat({:concat, {l, r}}, acc), do: flatten_concat(l, flatten_concat(r, acc))
@@ -136,12 +180,23 @@ defmodule MoreStreamData.RegexGen.AST do
     collapse_adjacent_literals(rest, [head | acc])
   end
 
+  defp group_opener?(:lparen), do: true
+  defp group_opener?({:capture_start, _}), do: true
+  defp group_opener?({:scoped_flags_start, _, _}), do: true
+  defp group_opener?({:lookahead_start, _}), do: true
+  defp group_opener?({:lookbehind_start, _}), do: true
+  defp group_opener?(_), do: false
+
   defp operand?({:literal, _}), do: true
   defp operand?(:empty), do: true
   defp operand?(:any_character), do: true
+  defp operand?(:generic_newline), do: true
   defp operand?({:meta_sequence, _}), do: true
+  defp operand?({:unicode_property, _, _}), do: true
+  defp operand?({:posix_class, _}), do: true
   defp operand?({:character_class, _, _}), do: true
-  defp operand?(char) when char in @delimiters, do: true
+  defp operand?({:backref, _}), do: true
+  defp operand?(tok) when tok in @delimiters or tok in @boundaries, do: true
   defp operand?(_), do: false
 
   defp precedence(:concat), do: 2
